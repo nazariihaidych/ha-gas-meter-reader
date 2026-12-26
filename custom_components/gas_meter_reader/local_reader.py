@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .photo import rotate, valid_region
 
@@ -34,8 +34,17 @@ WORK_SIDE = 1600  # longer side of the working image, px
 COARSE = 4  # downscale factor of the first alignment pass
 ANGLES = (-6.0, -3.0, 0.0, 3.0, 6.0)
 SCALES = tuple(float(s) for s in np.geomspace(0.75, 1.33, 9))
-ANCHOR_MARGIN_X = 0.35  # context kept around the counter, as part of its width
-ANCHOR_MARGIN_Y = 0.8  # ... and of its height
+# Context kept around the counter for alignment, as part of its width and height.
+# Small, because a meter that fills the photo leaves little room around the counter.
+ANCHOR_MARGIN_X = 0.12
+ANCHOR_MARGIN_Y = 0.5
+# The photo is padded by this part of the template, so a counter near the edge
+# (or its margin just outside the photo) can still be matched.
+EDGE_PAD = 0.4
+LEARN_AGREE_SCORE = 0.6  # a known digit on a confirmed photo must match at least this
+# A cell that matches another known digit this well is that digit: the typed value
+# has a typo there, so the cell is not learned under the typed label.
+LOOKS_LIKE_OTHER = 0.92
 DIGIT_W, DIGIT_H = 20, 32
 SLACK = 2  # px of shift tolerance when matching a digit
 CELL_INSET = 0.06  # trimmed from each side of a drum cell
@@ -69,22 +78,33 @@ def to_work(image: Image.Image, rotation: int) -> Image.Image:
     )
 
 
-def ncc(img: np.ndarray, tpl: np.ndarray) -> np.ndarray | None:
+class Searchable:
+    """An image prepared once for matching many templates against it."""
+
+    def __init__(self, img: np.ndarray) -> None:
+        """Precompute its spectrum and integral images."""
+        self.img = img.astype(np.float64)
+        self.shape = self.img.shape
+        self.spectrum = np.fft.rfft2(self.img)
+        self.ii = np.pad(self.img.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+        self.ii2 = np.pad((self.img * self.img).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+
+
+def ncc(img: np.ndarray | Searchable, tpl: np.ndarray) -> np.ndarray | None:
     """Normalised cross-correlation of tpl at every valid position in img."""
+    prep = img if isinstance(img, Searchable) else Searchable(img)
     th, tw = tpl.shape
-    h, w = img.shape
+    h, w = prep.shape
     if th > h or tw > w or th < 2 or tw < 2:
         return None
-    img = img.astype(np.float64)
     t = tpl.astype(np.float64) - tpl.mean()
     tnorm = float(np.sqrt((t * t).sum()))
     if tnorm < 1e-6:
         return None
     shape = (h, w)
-    corr = np.fft.irfft2(np.fft.rfft2(img, shape) * np.conj(np.fft.rfft2(t, shape)), shape)
+    corr = np.fft.irfft2(prep.spectrum * np.conj(np.fft.rfft2(t, shape)), shape)
     corr = corr[: h - th + 1, : w - tw + 1]
-    ii = np.pad(img.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
-    ii2 = np.pad((img * img).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    ii, ii2 = prep.ii, prep.ii2
 
     def box(s: np.ndarray) -> np.ndarray:
         return s[th:, tw:] - s[:-th, tw:] - s[th:, :-tw] + s[:-th, :-tw]
@@ -364,7 +384,14 @@ class LocalReader:
         )
         self._save_reference()
 
-    def set_meter_reference(self, image: Image.Image, meter_id: str) -> bool:
+    def set_meter_reference(
+        self,
+        image: Image.Image,
+        meter_id: str,
+        value: float | None = None,
+        integer_digits: int = 0,
+        decimal_digits: int = 0,
+    ) -> bool:
         """Adopt a new meter of the same model from a photo of it.
 
         If the photo lines up with the reference, the calibration fits the new
@@ -377,6 +404,10 @@ class LocalReader:
         align = self.align(image)
         if align is None or align.score < SURE_ALIGN_SCORE:
             return False
+        if value is not None and integer_digits:
+            labels = digit_labels(value, integer_digits, decimal_digits)
+            if not self._agrees(align, labels):
+                return False
         ref.meter_id = meter_id
         if ref.meter is None:
             self._save_reference()
@@ -398,6 +429,11 @@ class LocalReader:
         fill = int(np.asarray(work_img).mean())
         tpl = ref.template
         th, tw = tpl.shape
+        work_img = ImageOps.expand(
+            work_img,
+            border=(round(tw * EDGE_PAD), round(th * EDGE_PAD)),
+            fill=fill,
+        )
         best: tuple[float, float, float, int, int, Image.Image] | None = None
 
         def search(angles: tuple[float, ...], scales: tuple[float, ...]) -> None:
@@ -408,11 +444,14 @@ class LocalReader:
                     if angle == 0
                     else work_img.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=fill)
                 )
-                small = np.asarray(
-                    rotated.resize(
-                        (rotated.width // COARSE, rotated.height // COARSE), Image.Resampling.BOX
-                    ),
-                    dtype=np.float32,
+                small = Searchable(
+                    np.asarray(
+                        rotated.resize(
+                            (rotated.width // COARSE, rotated.height // COARSE),
+                            Image.Resampling.BOX,
+                        ),
+                        dtype=np.float32,
+                    )
                 )
                 for scale in scales:
                     t = _resize(tpl, round(tw * scale / COARSE), round(th * scale / COARSE))
@@ -566,10 +605,40 @@ class LocalReader:
             cells = self._cells(align, len(labels))
         except ValueError:
             return 0
-        added = sum(self.model.add(cell, label) for cell, label in zip(cells, labels, strict=True))
+        if not self._agrees(align, labels, cells):
+            return 0
+        added = 0
+        for cell, label in zip(cells, labels, strict=True):
+            scores = self.model.scores(cell)
+            other = max(float(scores[d]) for d in range(10) if d != label)
+            if other >= LOOKS_LIKE_OTHER and other > float(scores[label]) + 0.05:
+                continue
+            added += self.model.add(cell, label)
         if added:
             self._save_digits()
         return added
+
+    def _agrees(
+        self, align: Alignment, labels: list[int], cells: list[np.ndarray] | None = None
+    ) -> bool:
+        """Whether the digits already learned match the confirmed value on this photo.
+
+        A photo can line up at the wrong place with a fair score; its cells then
+        hold something else and would teach the reader garbage.
+        """
+        try:
+            cells = cells or self._cells(align, len(labels))
+        except ValueError:
+            return False
+        known = [
+            float(self.model.scores(cell)[label])
+            for cell, label in zip(cells, labels, strict=True)
+            if self.model.counts()[label]
+        ]
+        if not known:
+            return True
+        agree = sum(score >= LEARN_AGREE_SCORE for score in known)
+        return agree >= max(1, round(len(known) * 0.75))
 
     def forget_digits(self) -> None:
         """Start learning from scratch."""

@@ -723,8 +723,14 @@ class GasMeterProfile:
             _LOGGER.warning("Could not open photo of reading %s: %s", rec["id"], err)
             return
         if new_meter or not self.local.calibrated_for(self.meter_id):
+            counts = self._digit_counts() or (0, 0)
             adopted = await self.hass.async_add_executor_job(
-                self.local.set_meter_reference, image, self.meter_id
+                self.local.set_meter_reference,
+                image,
+                self.meter_id,
+                rec.get("value"),
+                counts[0],
+                counts[1],
             )
             if not adopted:
                 _LOGGER.info(

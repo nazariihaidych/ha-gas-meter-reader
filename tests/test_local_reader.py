@@ -108,3 +108,25 @@ def test_forget(tmp_path: Path) -> None:
     reader.forget_digits()
     assert sum(reader.model.counts().values()) == 0
     assert not (tmp_path / "digits.npz").exists()
+
+
+def test_counter_near_photo_edge(tmp_path: Path) -> None:
+    """Meter filling the photo: the counter's surroundings are partly outside it."""
+    reader = _trained(tmp_path)
+    res = reader.read(meter_photo("56789012", dx=-270, dy=-20), 5, 3, "SN48217735")
+    assert res.alignment_score > 0.8, res
+    assert res.raw == "56789012"
+
+
+def test_typo_in_confirmed_value_is_not_learned(tmp_path: Path) -> None:
+    """A confirmed value with a wrong digit must not teach that digit."""
+    reader = LocalReader(tmp_path)
+    reader.set_reference(meter_photo("01234567"), CAL, "SN48217735")
+    reader.learn(meter_photo("01234567"), 1234.567, 5, 3)
+    # Typo: the photo shows ...567 but 8 was typed for the last drum.
+    reader.learn(meter_photo("01234567", dx=6), 1234.568, 5, 3)
+    assert reader.model.counts()[8] == 0
+    # Typed value unrelated to the photo: nothing learned at all.
+    before = sum(reader.model.counts().values())
+    assert reader.learn(meter_photo("01234567", dx=-6), 9999.999, 5, 3) == 0
+    assert sum(reader.model.counts().values()) == before

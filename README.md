@@ -23,7 +23,7 @@ You take a photo of the meter, or just type the digits. The integration files th
 
 ## How the built-in reader works
 
-1. **Calibrate once.** After the first photo, open *Calibrate*. Draw a box around all counter drums, including the red ones, and a box around the serial number. Then set the number of whole-number and red digits. The dividers drawn on the box must fall between the drums. The photo you calibrate on becomes the **reference**.
+1. **Calibrate once.** After the first photo, open *Calibrate*. Leave out a fine test wheel (often the last red wheel with a reflector) that is not a digit drum: on a Mesura AG4, for example, set 5 whole-number digits and 2 red digits. Draw a box around all counter drums, including the red ones, and a box around the serial number. Then set the number of whole-number and red digits. The dividers drawn on the box must fall between the drums. The photo you calibrate on becomes the **reference**.
 2. **Alignment.** Each new photo is lined up with the reference, which handles small differences in position, distance and tilt (about ±6°). Shoot from roughly the same spot each time.
 3. **Learning.** It does not ship a pretrained model. It learns what each digit looks like **on your meter** from the readings you confirm or correct. Until it has seen all ten digits (usually 3–6 photos), every reading is a suggestion you confirm with one tap. After that, clear readings are accepted on their own.
 4. **Turning drums.** A drum between two numbers is resolved from the drum to its right. Anything unclear is held for review with the best guess filled in.
