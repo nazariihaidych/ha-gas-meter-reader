@@ -650,3 +650,77 @@ async def test_non_finite_tilt_refused(
         await ws.send_json({"id": i, "type": f"{DOMAIN}/level", "entry_id": entry.entry_id,
                             "record_id": rec["id"], "rotation": 0, key: value})
         assert not (await ws.receive_json())["success"]
+
+
+async def test_correcting_a_saved_reading_fixes_energy_statistics(
+    recorder_mock, hass: HomeAssistant, media_dir: Path, freezer
+) -> None:
+    """The statistics are adjusted for the time the wrong value was shown."""
+    from unittest.mock import MagicMock
+
+    from homeassistant.components.recorder import get_instance
+
+    from pytest_homeassistant_custom_component.components.recorder.common import (
+        async_wait_recording_done,
+    )
+
+    freezer.move_to("2026-12-20 09:02:00+00:00")
+    entry = await _setup(hass, ai=False)
+    profile = entry.runtime_data
+    await profile.async_add_manual_reading(100.0)
+    await hass.async_block_till_done()
+    await async_wait_recording_done(hass)
+
+    freezer.move_to("2026-12-20 09:12:00+00:00")
+    wrong = await profile.async_add_manual_reading(105.0)  # saved with a wrong value
+    await hass.async_block_till_done()
+    await async_wait_recording_done(hass)
+    assert hass.states.get("sensor.home_gas_reading").state == "105.0"
+
+    freezer.move_to("2026-12-20 11:47:00+00:00")
+    # Through the profile: a websocket login token would expire with the moved clock.
+    result = await profile.async_resolve(wrong["id"], 103.0)
+    assert result["energy_fix"] == "scheduled"
+    await hass.async_block_till_done()
+    await async_wait_recording_done(hass)
+    assert hass.states.get("sensor.home_gas_reading").state == "103.0"
+
+    instance = get_instance(hass)
+    adjust = MagicMock()
+    instance.async_adjust_statistics = adjust
+    # Not yet: the hour of the correction has not been compiled.
+    freezer.move_to("2026-12-20 12:05:00+00:00")
+    await profile._async_energy_tick()
+    adjust.assert_not_called()
+    assert len(profile.data["energy_fixes"]) == 1
+
+    freezer.move_to("2026-12-20 12:15:00+00:00")
+    await profile._async_energy_tick()
+    assert adjust.call_count == 2
+    (sid1, start, add, unit1), (sid2, end, sub, _) = (c.args for c in adjust.call_args_list)
+    assert sid1 == sid2 == "sensor.home_gas_reading"
+    assert (start.hour, start.minute, end.hour, end.minute) == (9, 10, 11, 45)
+    assert add == pytest.approx(-2.0) and sub == pytest.approx(2.0)
+    assert unit1 == "m³"
+    assert profile.data["energy_fixes"] == []
+
+
+async def test_reject_saved_reading_and_corrected_drums(
+    hass: HomeAssistant, media_dir: Path
+) -> None:
+    entry = await _setup(hass, ai=False)
+    profile = entry.runtime_data
+    profile.data["calibration"] = {**profile.data["calibration"], "integer_digits": 5, "decimal_digits": 2}
+    rec = {"ocr": {"raw_reading": "0600556"}, "taken_at": "2026-12-20T09:00:00+00:00"}
+    assert profile._corrected_drums(rec, 6005.59) == [6]
+    assert profile._corrected_drums(rec, 6005.56) == []
+    assert profile._corrected_drums(rec, 7116.99) == []  # 4 drums: a typo or another photo
+    assert profile._corrected_drums({"ocr": None}, 6005.59) == []
+
+    # Without the recorder, the person is told the statistics can't be fixed.
+    first = await profile.async_add_manual_reading(100.0)
+    second = await profile.async_add_manual_reading(105.0)
+    assert first["id"] != second["id"]
+    result = await profile.async_resolve(second["id"], reject=True)
+    assert result["energy_fix"] == "unavailable"
+    assert profile.last_accepted["value"] == 100.0

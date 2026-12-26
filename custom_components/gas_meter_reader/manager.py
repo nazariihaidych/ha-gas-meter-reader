@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 import copy
 from datetime import datetime, timedelta
+from functools import partial
 import logging
 from pathlib import Path
 import shutil
@@ -14,9 +15,11 @@ from typing import Any
 import uuid
 
 from homeassistant.components import persistent_notification
+from homeassistant.const import UnitOfVolume
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
     async_track_time_change,
@@ -25,7 +28,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import photo as ph
+from . import energy, photo as ph
 from .const import (
     ALLOWED_EXTENSIONS,
     CONF_AI_TASK_ENTITY,
@@ -76,10 +79,12 @@ from .const import (
     STORE_VERSION,
     WORK_DIR,
 )
-from .local_reader import LocalReader
+from .local_reader import LocalReader, digit_labels
 from .ocr import Attachment, OcrResult, async_read_with_ai_task, judge_reading
 
 _LOGGER = logging.getLogger(__name__)
+# Drums a single correction may teach the built-in reader (see _corrected_drums).
+MAX_CORRECTED_DRUMS = 3
 
 # Photos for the model: big enough for small serial numbers, small enough to be cheap.
 _FULL_PHOTO_MAX_SIDE = 1600
@@ -204,6 +209,8 @@ class GasMeterProfile:
             "meters": stored.get("meters") or [],
             "last_reminder": stored.get("last_reminder"),
             "recalibrate_required": bool(stored.get("recalibrate_required")),
+            # Energy statistics to correct after a saved reading changed (energy.py).
+            "energy_fixes": list(stored.get("energy_fixes") or []),
             "learn_conflicts": int(stored.get("learn_conflicts") or 0),
             "fit_warning": bool(stored.get("fit_warning")),
         }
@@ -241,6 +248,11 @@ class GasMeterProfile:
                 self.hass,
                 self._async_scan_inbox,
                 timedelta(seconds=INBOX_SCAN_INTERVAL_SECONDS),
+            )
+        )
+        self._unsubs.append(
+            async_track_time_interval(
+                self.hass, self._async_energy_tick, timedelta(minutes=10)
             )
         )
 
@@ -565,7 +577,9 @@ class GasMeterProfile:
             },
         )
 
-    async def _async_learn(self, rec: dict[str, Any], image: Any | None = None) -> None:
+    async def _async_learn(
+        self, rec: dict[str, Any], image: Any | None = None, corrected: list[int] | None = None
+    ) -> None:
         """Teach the local reader the digits of an accepted photo."""
         counts = self._digit_counts()
         if (
@@ -581,7 +595,14 @@ class GasMeterProfile:
             if image is None:
                 image = await self._async_load_image(rec)
             added = await self.hass.async_add_executor_job(
-                self.local.learn, image, rec["value"], counts[0], counts[1]
+                partial(
+                    self.local.learn,
+                    image,
+                    rec["value"],
+                    counts[0],
+                    counts[1],
+                    corrected=corrected or (),
+                )
             )
         except (OSError, ValueError, HomeAssistantError) as err:
             _LOGGER.warning("Could not learn from reading %s: %s", rec["id"], err)
@@ -673,8 +694,14 @@ class GasMeterProfile:
         digits are dropped and the built-in reader needs a new calibration.
         """
         switched = False
+        energy_fix: str | None = None
+        corrected: list[int] = []
         async with self._lock:
             rec = self.record(record_id)
+            was_ok = rec["status"] == STATUS_OK
+            old_value = rec.get("value")
+            # When the old value became the sensor's state.
+            saved_at = rec.get("resolved_at") or rec.get("uploaded_at") or rec["taken_at"]
             if reject:
                 rec["status"] = STATUS_REJECTED
                 rec["reasons"] = ["Rejected by user"]
@@ -687,6 +714,7 @@ class GasMeterProfile:
                     rec["meter_id"] = meter
                     switched = True
                 if value is not None:
+                    corrected = self._corrected_drums(rec, value)
                     rec["value"] = round(float(value), 6)
                     rec["manual"] = True
                 if rec.get("value") is None:
@@ -694,14 +722,147 @@ class GasMeterProfile:
                 rec["status"] = STATUS_OK
                 rec["reasons"] = ["Confirmed by user"]
             rec["resolved_at"] = dt_util.now().isoformat()
+            if was_ok and old_value is not None:
+                # A saved reading changed: the Energy statistics counted the old one.
+                right = (
+                    self._value_before(rec)
+                    if rec["status"] == STATUS_REJECTED
+                    else rec["value"]
+                )
+                if right is not None and abs(right - old_value) > 1e-9:
+                    energy_fix = self._queue_energy_fix(old_value, right, saved_at)
             await self._async_save()
         if switched and not same_model:
             await self._async_mark_different_model()
         if rec["status"] == STATUS_OK and rec.get("path"):
-            await self._async_after_accept(rec, None, switched and same_model)
+            await self._async_after_accept(rec, None, switched and same_model, corrected)
         self._async_updated()
         self._async_after_record(rec)
-        return rec
+        return {**rec, "energy_fix": energy_fix}
+
+    def _corrected_drums(self, rec: dict[str, Any], value: float) -> list[int]:
+        """Drums where a person's value differs from what the reader read.
+
+        At most MAX_CORRECTED_DRUMS: a reading that differs in more drums is
+        more likely a typo or a different photo than a misread drum.
+        """
+        counts = self._digit_counts()
+        raw = str((rec.get("ocr") or {}).get("raw_reading") or "")
+        if counts is None or not raw.isdigit():
+            return []
+        try:
+            labels = "".join(str(d) for d in digit_labels(float(value), *counts))
+        except ValueError:
+            return []
+        if len(raw) != len(labels):
+            return []
+        diff = [i for i, (a, b) in enumerate(zip(raw, labels, strict=True)) if a != b]
+        return diff if len(diff) <= MAX_CORRECTED_DRUMS else []
+
+    def _value_before(self, rec: dict[str, Any]) -> float | None:
+        """The accepted reading just before this one, by photo time."""
+        earlier = [
+            r
+            for r in self.records
+            if r is not rec
+            and r["status"] == STATUS_OK
+            and r.get("value") is not None
+            and r["taken_at"] < rec["taken_at"]
+        ]
+        return max(earlier, key=lambda r: r["taken_at"])["value"] if earlier else None
+
+    def _reading_entity_id(self) -> str | None:
+        return er.async_get(self.hass).async_get_entity_id(
+            "sensor", DOMAIN, f"{self.entry_id}_reading"
+        )
+
+    def _queue_energy_fix(self, wrong: float, right: float, saved_at: str) -> str:
+        """Remember to correct the statistics; returns what the person is told."""
+        entity_id = self._reading_entity_id()
+        if entity_id is None:
+            return "none"
+        if "recorder" not in self.hass.config.components:
+            return "unavailable"
+        self.data["energy_fixes"].append(
+            {
+                "id": uuid.uuid4().hex,
+                "entity_id": entity_id,
+                "wrong": wrong,
+                "right": right,
+                "since": saved_at,
+                "created": dt_util.utcnow().isoformat(),
+            }
+        )
+        return "scheduled"
+
+    async def _async_energy_tick(self, _now: datetime | None = None) -> None:
+        """Apply the statistics fixes whose period has been compiled."""
+        fixes = list(self.data.get("energy_fixes") or [])
+        if not fixes or "recorder" not in self.hass.config.components:
+            return
+        from homeassistant.components.recorder import (  # noqa: PLC0415
+            get_instance,
+            history,
+        )
+
+        instance = get_instance(self.hass)
+        now = dt_util.utcnow()
+        done: set[str] = set()
+        for fix in fixes:
+            since = dt_util.parse_datetime(fix["since"])
+            created = dt_util.parse_datetime(fix["created"]) or now
+            if since is None:
+                done.add(fix["id"])
+                continue
+            since = dt_util.as_utc(since)
+            try:
+                states = await instance.async_add_executor_job(
+                    partial(
+                        history.state_changes_during_period,
+                        self.hass,
+                        since - timedelta(minutes=10),
+                        now,
+                        fix["entity_id"],
+                        no_attributes=True,
+                        include_start_time_state=True,
+                    )
+                )
+            except Exception:  # noqa: BLE001 - retried at the next tick
+                _LOGGER.exception("Could not read the history of %s", fix["entity_id"])
+                continue
+            changes = [
+                (state.last_changed, _number(state.state))
+                for state in states.get(fix["entity_id"], [])
+            ]
+            outcome = energy.plan_fix(changes, fix["wrong"], fix["right"], since)
+            if outcome == "wait":
+                if now - created > energy.GIVE_UP_AFTER:
+                    done.add(fix["id"])
+                continue
+            if isinstance(outcome, energy.FixPlan):
+                if now < outcome.due:
+                    continue
+                unit = UnitOfVolume.CUBIC_METERS
+                instance.async_adjust_statistics(fix["entity_id"], outcome.start, outcome.adjust, unit)
+                instance.async_adjust_statistics(fix["entity_id"], outcome.end, -outcome.adjust, unit)
+                _LOGGER.info(
+                    "Energy statistics of %s corrected by %+.3f m³ from %s to %s",
+                    fix["entity_id"], outcome.adjust, outcome.start, outcome.end,
+                )
+            elif outcome == "reset":
+                await self.async_notify(
+                    "energy",
+                    "Gas meter: check the Energy statistics",
+                    f"{self.name}: a corrected reading ({fix['wrong']} → {fix['right']} m³)"
+                    " changed by more than 10%, which Home Assistant counts as a meter reset."
+                    " Fix the gas statistics by hand in Developer tools → Statistics.",
+                )
+            done.add(fix["id"])
+        if done:
+            self.data["energy_fixes"] = [
+                f for f in self.data["energy_fixes"] if f["id"] not in done
+            ]
+            await self._async_save()
 
     async def async_add_manual_reading(
         self, value: float, taken_at: datetime | None = None
@@ -761,7 +922,11 @@ class GasMeterProfile:
         self._async_updated()
 
     async def _async_after_accept(
-        self, rec: dict[str, Any], image: Any | None, new_meter: bool = False
+        self,
+        rec: dict[str, Any],
+        image: Any | None,
+        new_meter: bool = False,
+        corrected: list[int] | None = None,
     ) -> None:
         """After a photo reading is accepted: adopt a new meter, then learn."""
         if self.engine != ENGINE_LOCAL or self.local.reference is None or not rec.get("path"):
@@ -792,7 +957,7 @@ class GasMeterProfile:
                     " recalibrate on it", self.meter_id
                 )
         if self.local.calibrated_for(self.meter_id):
-            await self._async_learn(rec, image)
+            await self._async_learn(rec, image, corrected)
 
     async def _async_switch_meter(self, meter_id: str) -> None:
         new_id = ph.normalize_meter_id(meter_id)
@@ -1106,3 +1271,10 @@ def loaded_profiles(hass: HomeAssistant) -> list[GasMeterProfile]:
         for entry in hass.config_entries.async_loaded_entries(DOMAIN)
         if isinstance(getattr(entry, "runtime_data", None), GasMeterProfile)
     ]
+
+
+def _number(state: str) -> float | None:
+    try:
+        return float(state)
+    except (TypeError, ValueError):
+        return None

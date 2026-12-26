@@ -20,6 +20,7 @@ is blocking: call it from an executor.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -49,7 +50,11 @@ EDGE_PAD = 0.4
 # real photos fitting boxes gave 0.84-1.0; boxes a third of a drum off, or the
 # wrong digit count, gave 0.15-0.69.
 FIT_MIN_CENTRED = 0.72
-LEARN_AGREE_SCORE = 0.6  # a known digit on a confirmed photo must match at least this
+LEARN_AGREE_SCORE = 0.6
+# A corrected drum removes samples of other digits this similar to it: a
+# sample learned from the same photo under the wrong digit scores about 1.0,
+# while different digits on the same meter stay below 0.8.
+CORRECTION_FORGET = 0.93  # a known digit on a confirmed photo must match at least this
 # A cell that matches another known digit this well is that digit: the typed value
 # has a typo there, so the cell is not learned under the typed label.
 LOOKS_LIKE_OTHER = 0.9
@@ -286,6 +291,19 @@ class DigitModel:
             if mask.any():
                 out[d] = float(sims[mask].max())
         return out
+
+    def forget_like(self, cell: np.ndarray, label: int, threshold: float) -> int:
+        """Drop samples of other digits at least threshold-similar to the cell."""
+        if not len(self.x):
+            return 0
+        views = self.windows(cell)
+        sims = (_unit(views[len(views) // 2][None]) @ self._vecs.T)[0]
+        drop = (self.y != label) & (sims >= threshold)
+        if not drop.any():
+            return 0
+        self.x, self.y = self.x[~drop], self.y[~drop]
+        self._vecs = _unit(self.x) if len(self.x) else np.zeros((0, DIGIT_H * DIGIT_W))
+        return int(drop.sum())
 
     def add(self, cell: np.ndarray, label: int) -> bool:
         """Learn a cell; False if an almost identical sample is already known."""
@@ -703,9 +721,20 @@ class LocalReader:
     # --------------------------------------------------------------- learning
 
     def learn(
-        self, image: Image.Image, value: float, integer_digits: int, decimal_digits: int
+        self,
+        image: Image.Image,
+        value: float,
+        integer_digits: int,
+        decimal_digits: int,
+        corrected: Iterable[int] = (),
     ) -> int:
         """Learn the drum digits of a confirmed reading; returns samples added.
+
+        corrected: drums (0 = leftmost) a person corrected after the reader
+        read them wrongly. Those are learned even where the reader was sure
+        of another digit, and samples of other digits that look the same
+        (usually learned from this very photo when it was saved with the
+        wrong value) are removed.
 
         Sets last_learn. A "conflict" on photos that line up well, again and
         again, means the boxes do not fit the drums (or the digit count is
@@ -729,7 +758,13 @@ class LocalReader:
             self.last_learn = "conflict"
             return 0
         added = 0
-        for cell, label in zip(cells, labels, strict=True):
+        corrected = set(corrected)
+        changed = False
+        for i, (cell, label) in enumerate(zip(cells, labels, strict=True)):
+            if i in corrected:
+                changed |= self.model.forget_like(cell, label, CORRECTION_FORGET) > 0
+                added += self.model.add(cell, label)
+                continue
             scores = self.model.scores(cell)
             other = max(float(scores[d]) for d in range(10) if d != label)
             if self.model.counts()[label]:
@@ -739,7 +774,7 @@ class LocalReader:
             if typo:
                 continue
             added += self.model.add(cell, label)
-        if added:
+        if added or changed:
             self._save_digits()
         self.last_learn = "learned" if added else "nothing_new"
         return added

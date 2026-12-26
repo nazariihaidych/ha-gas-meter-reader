@@ -62,6 +62,7 @@ class GasMeterReaderPanel extends HTMLElement {
     this._addMode = localStorage.getItem(`${DOMAIN}_add_mode`) || "photo";
     this._drafts = {}; // values typed into pending readings survive re-renders
     this._lightbox = null;
+    this._editing = null; // id of a saved reading being corrected
     this._narrow = false;
   }
 
@@ -182,12 +183,20 @@ class GasMeterReaderPanel extends HTMLElement {
     });
   }
 
-  async _resolve(recordId, opts) {
+  async _resolve(recordId, opts, correcting = false) {
     const p = this.profile;
     await this._run(async () => {
-      await this._ws("resolve", { entry_id: p.entry_id, record_id: recordId, ...opts });
+      const r = await this._ws("resolve", { entry_id: p.entry_id, record_id: recordId, ...opts });
       delete this._drafts[recordId];
-      this._message = { text: opts.reject ? "Reading rejected." : "Reading saved." };
+      delete this._drafts[`edit-${recordId}`];
+      this._editing = null;
+      let text = opts.reject ? "Reading rejected." : correcting ? "Reading corrected." : "Reading saved.";
+      if (correcting && !opts.reject && r?.path) text += " The reader learns from your correction.";
+      const energy = {
+        scheduled: " The Energy dashboard will be corrected within about two hours, once Home Assistant has stored this hour's statistics.",
+        unavailable: " The Energy statistics can't be corrected: the recorder isn't running.",
+      }[r?.energy_fix];
+      this._message = { text: text + (energy || "") };
     });
   }
 
@@ -657,6 +666,8 @@ class GasMeterReaderPanel extends HTMLElement {
         <div class="sub">Last reading</div>
         <div class="value">${this._fmt(last?.value, p)}<small> m³</small></div>
         <div class="sub">${last ? `${esc(fmtTime(last.taken_at))} · ${esc(ago(last.taken_at))}` : "No reading yet"}</div>
+        ${last && this._editing !== last.id ? `<button class="flat small-btn" data-act="edit" data-record="${esc(last.id)}">✎ Wrong? Correct it</button>` : ""}
+        ${last && this._editing === last.id ? this._editor(last, p, busy) : ""}
         <div class="chips">
           <span class="chip">Meter ${esc(p.meter_id || "—")}</span>
           <span class="chip">${esc(ENGINE_LABELS[p.engine] || p.engine)}</span>
@@ -716,6 +727,25 @@ class GasMeterReaderPanel extends HTMLElement {
       </details>` : ""}`;
   }
 
+  // Correct or reject a reading that was already saved.
+  _editor(r, p, busy) {
+    const key = `edit-${r.id}`;
+    const draft = this._drafts[key] ?? this._fmt(r.value, p);
+    return `
+      <div class="editor">
+        ${r.path ? `<img class="photo wide-photo" data-record="${esc(r.id)}" data-open="1" alt="meter photo">` : ""}
+        <label class="field">Correct reading, m³
+          <input class="edit-val big-input" data-record="${esc(r.id)}" inputmode="decimal" autocomplete="off" value="${esc(draft)}">
+        </label>
+        <p class="sub">Type what the counter shows: black digits, a dot or comma, then all red digits, e.g. <b>${esc(this._example(p))}</b>.</p>
+        <div class="actions">
+          <button class="primary" data-act="save-edit" data-record="${esc(r.id)}" ${busy}>Save correction</button>
+          <button class="flat" data-act="cancel-edit" ${busy}>Cancel</button>
+          <button class="flat danger" data-act="reject-saved" data-record="${esc(r.id)}" ${busy}>Reject this reading</button>
+        </div>
+      </div>`;
+  }
+
   _fitBanner(p, busy) {
     if (!p.local?.fit_warning) return "";
     return `
@@ -762,8 +792,12 @@ class GasMeterReaderPanel extends HTMLElement {
             <div class="hist-value">${this._fmt(r.value, p)} <small>m³</small>${r.manual ? ` <span class="sub">typed</span>` : ""}</div>
             <div class="sub">${esc(fmtTime(r.taken_at))} · meter ${esc(r.meter_id)}${r.detected_meter_id && r.detected_meter_id !== r.meter_id ? ` (photo: ${esc(r.detected_meter_id)})` : ""}</div>
           </div>
-          <span class="chip ${r.status === "ok" ? "ok" : r.status === "rejected" ? "" : "warn"}">${esc(STATUS_LABELS[r.status] || r.status)}</span>
-        </div>`
+          <div class="hist-side">
+            <span class="chip ${r.status === "ok" ? "ok" : r.status === "rejected" ? "" : "warn"}">${esc(STATUS_LABELS[r.status] || r.status)}</span>
+            ${r.status === "ok" && this._editing !== r.id ? `<button class="flat small-btn" data-act="edit" data-record="${esc(r.id)}">✎ Correct</button>` : ""}
+          </div>
+        </div>
+        ${this._editing === r.id ? this._editor(r, p, this._busy ? "disabled" : "") : ""}`
       )
       .join("");
     return `<div class="card"><h2>Readings</h2>${rows}</div>`;
@@ -913,6 +947,13 @@ class GasMeterReaderPanel extends HTMLElement {
           <li>the meter id on the photo is different (a replaced meter?).</li>
         </ul>
         <p><b>Confirm</b> saves it (correct the number first if needed), <b>Read again</b> reads the photo once more, <b>Reject</b> discards it. Confirmed readings teach the built-in reader.</p>`)}
+      ${s("A saved reading is wrong", `
+        <p>Press <b>✎ Correct</b> next to the reading in History, or <b>Wrong? Correct it</b> under the last reading, type what the counter shows and save. <b>Reject this reading</b> removes it; the sensor goes back to the reading before it.</p>
+        <ul>
+          <li>The built-in reader learns the digits you corrected and forgets what it wrongly learned from that photo, so it doesn't repeat the mistake. A correction teaches at most three drums; more than that is more likely a typo.</li>
+          <li>The Energy dashboard is corrected too: the extra gas counted while the wrong value was shown is taken out, so no false bars remain. This happens within about two hours, once Home Assistant has stored the statistics of that hour.</li>
+          <li>If the wrong value differed by more than 10%, Home Assistant counted it as a meter reset; you get a notification to fix the statistics by hand in Developer tools → Statistics.</li>
+        </ul>`)}
       ${s("Calibration tips", `
         <ul>
           <li><b>Yellow lines</b> divide the reading box into one cell per drum. Each digit must sit in the middle of its cell.</li>
@@ -968,6 +1009,7 @@ class GasMeterReaderPanel extends HTMLElement {
     );
     root.querySelectorAll("input.file").forEach((f) => f.addEventListener("change", (ev) => this._upload(ev.target.files?.[0])));
     root.querySelectorAll("input.val").forEach((i) => i.addEventListener("input", () => (this._drafts[i.dataset.record] = i.value)));
+    root.querySelectorAll("input.edit-val").forEach((i) => i.addEventListener("input", () => (this._drafts[`edit-${i.dataset.record}`] = i.value)));
     const num = (id) => {
       const v = root.querySelector(id)?.value;
       return v === "" || v === undefined ? null : parseInt(v, 10);
@@ -1008,6 +1050,20 @@ class GasMeterReaderPanel extends HTMLElement {
           case "close-lightbox":
             this._lightbox = null;
             return this._render();
+          case "edit":
+            this._editing = id;
+            this._render();
+            this.shadowRoot.querySelector(`input.edit-val[data-record="${id}"]`)?.focus();
+            return;
+          case "cancel-edit":
+            this._editing = null;
+            return this._render();
+          case "save-edit": {
+            const v = root.querySelector(`input.edit-val[data-record="${id}"]`)?.value?.trim();
+            return v ? this._resolve(id, { value: v }, true) : this._say("Type the correct reading.", true);
+          }
+          case "reject-saved":
+            return confirm("Reject this saved reading? The sensor goes back to the reading before it.") && this._resolve(id, { reject: true }, true);
           case "confirm":
             return this._resolve(id, { value: val() || null });
           case "accept-meter":
@@ -1160,6 +1216,10 @@ const STYLE = `
   .hist { display:flex; align-items:center; gap:12px; padding:10px 0; border-top:1px solid var(--divider-color); }
   .hist:first-of-type { border-top:none; }
   .hist-main { flex:1; min-width:0; }
+  .hist-side { display:flex; flex-direction:column; align-items:flex-end; gap:6px; }
+  .editor { margin:8px 0 12px; padding:12px; border-radius:10px; background:var(--secondary-background-color); }
+  .wide-photo { width:100%; max-height:300px; object-fit:contain; border-radius:8px; background:#000; cursor:zoom-in; display:block; }
+  .hero .small-btn { margin-top:8px; }
   .hist-value { font-size:18px; font-variant-numeric:tabular-nums; }
   .thumb { width:72px; height:54px; object-fit:cover; border-radius:6px; background:var(--secondary-background-color); flex:none; cursor:zoom-in; }
   .thumb.none { display:flex; align-items:center; justify-content:center; cursor:default; }

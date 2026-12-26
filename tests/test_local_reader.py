@@ -208,3 +208,25 @@ def test_reads_much_closer_or_further(tmp_path: Path, scale: float) -> None:
     res = reader.read(meter_photo("56789012", scale=scale), 5, 3, "SN48217735")
     assert res.alignment_score >= 0.8, res
     assert res.raw == "56789012", res
+
+
+def test_correction_replaces_a_wrongly_learned_digit(tmp_path: Path) -> None:
+    """A misread saved automatically is learned under the wrong digit; correcting it fixes that."""
+    reader = LocalReader(tmp_path)
+    reader.set_reference(meter_photo("01234567"), CAL, "SN48217735")
+    reader.learn(meter_photo("01234567"), 1234.567, 5, 3)
+    reader.learn(meter_photo("89012345", dx=10), 89012.345, 5, 3)
+    photo = meter_photo("56789012", dx=-8)
+    # As if the reader had read the last drum (a 2) as 7 and the reading was saved.
+    align = reader.align(photo)
+    reader.model.add(reader._cells(align, 8)[7], 7)
+    reader.model.add(reader._cells(reader.align(meter_photo("56789012", dx=4)), 8)[7], 7)
+    assert reader.read(photo, 5, 3, "SN48217735").raw == "56789017"
+
+    reader.learn(photo, 56789.012, 5, 3, corrected=[7])
+    assert reader.read(photo, 5, 3, "SN48217735").raw == "56789012"
+    assert reader.read(meter_photo("56789012", dx=6), 5, 3, "SN48217735").raw == "56789012"
+    # A plain confirmation (nothing corrected) still keeps the typo guard.
+    before = reader.model.counts()
+    reader.learn(meter_photo("56789012"), 56789.013, 5, 3)
+    assert reader.model.counts()[3] == before[3]
