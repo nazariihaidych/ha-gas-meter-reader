@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from http import HTTPStatus
 import logging
+import math
 
 from aiohttp import BodyPartReader, web
 
@@ -99,8 +100,10 @@ class CalibrationImageView(HomeAssistantView):
         try:
             rotation = int(request.query["rotation"]) if "rotation" in request.query else None
             tilt = float(request.query["tilt"]) if request.query.get("tilt") else None
+            if tilt is not None and not (math.isfinite(tilt) and -15 <= tilt <= 15):
+                raise ValueError("tilt out of range")
         except ValueError:
-            return self.json_message("rotation and tilt must be numbers", HTTPStatus.BAD_REQUEST)
+            return self.json_message("rotation must be a number and tilt between -15 and 15", HTTPStatus.BAD_REQUEST)
         try:
             profile = get_profile(hass, entry_id)
             data = await profile.async_calibration_image(record_id, rotation, tilt)

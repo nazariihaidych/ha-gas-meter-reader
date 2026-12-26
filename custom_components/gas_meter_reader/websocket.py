@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import math
 from typing import Any
 
 import voluptuous as vol
@@ -15,6 +16,16 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN, REGIONS
 from .manager import get_profile, loaded_profiles
 from .ocr import parse_manual_reading
+
+def _finite(value: Any) -> float:
+    """A float that is not NaN or infinite (NaN passes vol.Range unnoticed)."""
+    number = float(value)
+    if not math.isfinite(number):
+        raise vol.Invalid("must be a finite number")
+    return number
+
+
+_TILT = vol.All(_finite, vol.Range(min=-15, max=15))
 
 _REGION = vol.Any(
     None,
@@ -84,9 +95,7 @@ def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnection, 
         vol.Required("calibration"): vol.Schema(
             {
                 vol.Optional("rotation"): vol.In([0, 90, 180, 270]),
-                vol.Optional("tilt"): vol.Any(
-                    None, vol.All(vol.Coerce(float), vol.Range(min=-15, max=15))
-                ),
+                vol.Optional("tilt"): vol.Any(None, _TILT),
                 vol.Optional("integer_digits"): vol.Any(None, vol.All(int, vol.Range(min=1, max=12))),
                 vol.Optional("decimal_digits"): vol.All(int, vol.Range(min=0, max=4)),
                 vol.Optional("meter_id_hint"): str,
@@ -142,7 +151,19 @@ async def ws_reprocess(hass: HomeAssistant, connection: websocket_api.ActiveConn
 )
 @websocket_api.async_response
 async def ws_resolve(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
-    """Confirm, correct or reject a reading."""
+    """Confirm, correct or reject a reading.
+
+    Anyone may confirm, correct or reject. Changing the meter through it
+    (accepting the id on the photo or entering a new one) is for admins, like
+    set_meter_id: it can forget what the built-in reader learned.
+    """
+    if (msg["accept_meter_id"] or msg.get("new_meter_id")) and not connection.user.is_admin:
+        connection.send_error(
+            msg["id"],
+            websocket_api.ERR_UNAUTHORIZED,
+            "Only an administrator can change the meter",
+        )
+        return
     try:
         value = msg.get("value")
         parsed = None if value in (None, "") else parse_manual_reading(value)
@@ -260,8 +281,8 @@ async def ws_learning(hass: HomeAssistant, connection: websocket_api.ActiveConne
         vol.Required("entry_id"): str,
         vol.Optional("record_id"): vol.Any(None, str),
         vol.Required("rotation"): vol.In([0, 90, 180, 270]),
-        vol.Optional("from_tilt", default=0.0): vol.Any(None, vol.Coerce(float)),
-        vol.Optional("to_tilt"): vol.Any(None, vol.All(vol.Coerce(float), vol.Range(min=-15, max=15))),
+        vol.Optional("from_tilt", default=0.0): vol.Any(None, _TILT),
+        vol.Optional("to_tilt"): vol.Any(None, _TILT),
         vol.Optional("regions", default={}): {vol.In(REGIONS): _REGION},
     }
 )

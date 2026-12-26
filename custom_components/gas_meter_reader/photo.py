@@ -175,7 +175,7 @@ def _fill(img: Image.Image) -> Any:
 
 def level(img: Image.Image, tilt: float | None) -> Image.Image:
     """Rotate by tilt degrees (counter-clockwise), keeping the whole photo."""
-    if not tilt:
+    if not tilt or not math.isfinite(float(tilt)):
         return img
     return img.rotate(
         float(tilt), resample=Image.Resampling.BICUBIC, expand=True, fillcolor=_fill(img)

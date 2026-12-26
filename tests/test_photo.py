@@ -114,3 +114,9 @@ def test_upright_applies_rotation_then_tilt() -> None:
     img = Image.new("RGB", (400, 200))
     assert ph.upright(img, {"rotation": 90, "tilt": None}).size == (200, 400)
     assert ph.upright(img, {"rotation": 0, "tilt": 10}).size[0] > 400
+
+
+def test_level_ignores_non_finite_tilt() -> None:
+    img = Image.new("RGB", (100, 80))
+    for bad in (float("nan"), float("inf")):
+        assert ph.level(img, bad).size == (100, 80)

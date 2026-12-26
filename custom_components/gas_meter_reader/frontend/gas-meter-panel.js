@@ -429,17 +429,19 @@ class GasMeterReaderPanel extends HTMLElement {
     const pending = p.pending
       .map((r) => {
         const mismatch = r.status === "meter_mismatch";
-        const maybeNewMeter = mismatch || r.status === "needs_review";
+        // Changing the meter is for admins; others can still confirm, correct or reject.
+        const maybeNewMeter = this.isAdmin && (mismatch || r.status === "needs_review");
         return `
         <div class="pending">
           ${r.path ? `<img class="thumb" data-record="${esc(r.id)}" alt="meter photo">` : ""}
           <div class="grow">
             <div><b>${esc(STATUS_LABELS[r.status] || r.status)}</b> · ${esc(fmtTime(r.taken_at))}</div>
             <div class="sub">${esc((r.reasons || []).join("; "))}</div>
+            ${mismatch && !this.isAdmin ? `<div class="sub">If the meter was replaced, ask an administrator to change it.</div>` : ""}
             <div class="row">
               <input class="val" data-record="${esc(r.id)}" inputmode="decimal" placeholder="Reading, m³" value="${r.value ?? ""}">
               <button data-act="confirm" data-record="${esc(r.id)}" ${busy}>Confirm</button>
-              ${mismatch ? `<button data-act="accept-meter" data-record="${esc(r.id)}" ${busy}>New meter ${esc(r.detected_meter_id)}</button>` : ""}
+              ${mismatch && this.isAdmin ? `<button data-act="accept-meter" data-record="${esc(r.id)}" ${busy}>New meter ${esc(r.detected_meter_id)}</button>` : ""}
               ${r.path ? `<button class="flat" data-act="reread" data-record="${esc(r.id)}" ${busy}>Read again</button>` : ""}
               <button class="flat danger" data-act="reject" data-record="${esc(r.id)}" ${busy}>Reject</button>
             </div>

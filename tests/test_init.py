@@ -602,3 +602,51 @@ async def test_fit_warning_after_repeated_conflicts(
     await hass.async_block_till_done(wait_background_tasks=True)
     assert not profile.summary()["local"]["fit_warning"]
     assert f"{DOMAIN}_{entry.entry_id}_fit" not in pn._async_get_or_create_notifications(hass)
+
+
+async def test_non_admin_cannot_change_meter_through_resolve(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client, hass_admin_user
+) -> None:
+    from .meter_images import as_jpeg, meter_photo
+
+    entry = await _setup(hass, ai=False)
+    client = await hass_client()
+    rec = await _upload(client, entry.entry_id, as_jpeg(meter_photo("01234567")))
+    meter_before = entry.runtime_data.meter_id
+    hass_admin_user.groups = []  # now a plain user
+    ws = await hass_ws_client(hass)
+
+    for i, opts in enumerate(({"new_meter_id": "NEW1", "same_model": False}, {"accept_meter_id": True}), 1):
+        await ws.send_json({"id": i, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id,
+                            "record_id": rec["id"], **opts})
+        msg = await ws.receive_json()
+        assert not msg["success"] and msg["error"]["code"] == "unauthorized"
+    assert entry.runtime_data.meter_id == meter_before
+
+    # A plain reading confirmation still works.
+    await ws.send_json({"id": 3, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id,
+                        "record_id": rec["id"], "value": "1234.567"})
+    assert (await ws.receive_json())["success"]
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "20"])
+async def test_non_finite_tilt_refused(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client, bad: str
+) -> None:
+    from .meter_images import as_jpeg, meter_photo
+
+    entry = await _setup(hass, ai=False)
+    client, ws = await hass_client(), await hass_ws_client(hass)
+    rec = await _upload(client, entry.entry_id, as_jpeg(meter_photo("01234567")))
+
+    resp = await client.get(f"/api/{DOMAIN}/calibration_image/{entry.entry_id}?tilt={bad}")
+    assert resp.status == 400
+
+    value = bad  # as a string: a bare NaN is not valid JSON, but float("nan") works
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/save_calibration", "entry_id": entry.entry_id,
+                        "record_id": rec["id"], "calibration": {"tilt": value}})
+    assert not (await ws.receive_json())["success"]
+    for i, key in ((2, "from_tilt"), (3, "to_tilt")):
+        await ws.send_json({"id": i, "type": f"{DOMAIN}/level", "entry_id": entry.entry_id,
+                            "record_id": rec["id"], "rotation": 0, key: value})
+        assert not (await ws.receive_json())["success"]
