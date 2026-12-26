@@ -141,6 +141,10 @@
         "meter_id": {
           "name": "Meter id",
           "description": "Id of the new meter."
+        },
+        "same_model": {
+          "name": "Same model",
+          "description": "The new meter looks like the old one. Off: the built-in reader forgets the learned digits and needs a new calibration."
         }
       }
     },

@@ -58,7 +58,7 @@ def async_register_services(hass: HomeAssistant) -> None:
 
     async def set_meter_id(call: ServiceCall) -> None:
         profile = get_profile(hass, call.data[ATTR_CONFIG_ENTRY_ID])
-        await profile.async_set_meter_id(call.data["meter_id"])
+        await profile.async_set_meter_id(call.data["meter_id"], call.data["same_model"])
 
     async def send_reminder(call: ServiceCall) -> None:
         await get_profile(hass, call.data[ATTR_CONFIG_ENTRY_ID]).async_send_reminder()
@@ -94,7 +94,13 @@ def async_register_services(hass: HomeAssistant) -> None:
         DOMAIN,
         "set_meter_id",
         set_meter_id,
-        schema=vol.Schema({**_BASE, vol.Required("meter_id"): cv.string}),
+        schema=vol.Schema(
+            {
+                **_BASE,
+                vol.Required("meter_id"): cv.string,
+                vol.Optional("same_model", default=True): cv.boolean,
+            }
+        ),
     )
     hass.services.async_register(
         DOMAIN, "send_reminder", send_reminder, schema=vol.Schema(_BASE)

@@ -29,6 +29,13 @@ You take a photo of the meter, or just type the digits. The integration files th
 4. **Turning drums.** A drum between two numbers is resolved from the drum to its right. Anything unclear is held for review with the best guess filled in.
 5. **Meter check.** The serial-number area is compared with that of the current meter. If it looks different, you are asked whether the meter was replaced, and you type the new id once.
 
+### When the meter is replaced
+
+Record the new meter: either confirm a photo flagged as a different meter (*New meter, same model* or *New meter, different model*), or use *Meter replaced?* on the page or the `set_meter_id` service (`same_model`).
+
+- **Same model, same place.** Nothing to do. The first photo of the new meter that lines up clearly with the calibration takes it over, and the learned digits are kept. If you have no photo yet, *Same model, same place: keep calibration* on the banner does it.
+- **Different model.** The learned digits are dropped and a banner asks you to recalibrate. Take a photo of the new meter, press *Recalibrate on the latest photo*, draw the regions and save. It then re-learns from the new meter's confirmed photos only; old-meter photos are never used.
+
 It uses only numpy and Pillow, which Home Assistant already ships. A 12 MP photo takes about half a second on a desktop and a few seconds on a Raspberry Pi. The learned data is in `.storage/gas_meter_reader/<entry id>/`; *Calibrate → Forget learned digits* starts over.
 
 ## Install

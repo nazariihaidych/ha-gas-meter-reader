@@ -42,7 +42,10 @@ CELL_INSET = 0.06  # trimmed from each side of a drum cell
 MAX_PER_LABEL = 40
 NOVELTY = 0.97  # a sample this similar to a known one adds nothing
 
-MIN_ALIGN_SCORE = 0.35
+MIN_ALIGN_SCORE = 0.5  # below this the counter is "not found"; a mistake only means review
+# Learning or keeping a calibration for a new meter needs a clear match: a different
+# meter model can still line up at about 0.5, same-model photos are above 0.8.
+SURE_ALIGN_SCORE = 0.7
 DIGIT_MIN_SCORE = 0.70
 DIGIT_MIN_MARGIN = 0.04
 ROLL_MIN_SCORE = 0.55  # both halves of a turning drum must match at least this
@@ -184,6 +187,7 @@ class Reference:
     meter: np.ndarray | None  # x, y, w, h
     meter_ref: np.ndarray | None  # grayscale meter id area of the current meter
     meter_ref_id: str
+    meter_id: str = ""  # meter the calibration was made for
 
 
 class DigitModel:
@@ -268,6 +272,7 @@ class LocalReader:
                     meter=d["meter"] if has_meter else None,
                     meter_ref=d["meter_ref"].astype(np.float32) if has_meter_ref else None,
                     meter_ref_id=str(d["meter_ref_id"]),
+                    meter_id=str(d["meter_id"]) if "meter_id" in d else "",
                 )
         digits = self.folder / _DIGITS
         if digits.is_file():
@@ -295,6 +300,7 @@ class LocalReader:
                     else empty
                 ),
                 meter_ref_id=np.array(ref.meter_ref_id),
+                meter_id=np.array(ref.meter_id),
             )
 
     def _save_digits(self) -> None:
@@ -308,7 +314,20 @@ class LocalReader:
             "calibrated": self.reference is not None,
             "digits_learned": self.model.counts(),
             "meter_reference": self.reference.meter_ref_id if self.reference else None,
+            "calibrated_for": self.reference.meter_id if self.reference else None,
         }
+
+    def calibrated_for(self, meter_id: str) -> bool:
+        """Whether the reference was made for this meter (unknown counts as yes)."""
+        ref = self.reference
+        return ref is not None and (not ref.meter_id or ref.meter_id == meter_id)
+
+    def adopt_meter(self, meter_id: str) -> None:
+        """Keep the calibration for a new meter of the same model in the same place."""
+        if self.reference is None:
+            return
+        self.reference.meter_id = meter_id
+        self._save_reference()
 
     # ------------------------------------------------------------ calibration
 
@@ -341,17 +360,27 @@ class LocalReader:
             meter=meter,
             meter_ref=_crop(work, tuple(meter)) if meter is not None else None,
             meter_ref_id=meter_id if meter is not None else "",
+            meter_id=meter_id,
         )
         self._save_reference()
 
     def set_meter_reference(self, image: Image.Image, meter_id: str) -> bool:
-        """Remember how the serial number of a (new) meter looks, from an aligned photo."""
+        """Adopt a new meter of the same model from a photo of it.
+
+        If the photo lines up with the reference, the calibration fits the new
+        meter: it is kept for it, and the serial number area is remembered.
+        Returns False when the photo does not line up (recalibrate instead).
+        """
         ref = self.reference
-        if ref is None or ref.meter is None:
+        if ref is None:
             return False
         align = self.align(image)
-        if align is None:
+        if align is None or align.score < SURE_ALIGN_SCORE:
             return False
+        ref.meter_id = meter_id
+        if ref.meter is None:
+            self._save_reference()
+            return True
         ref.meter_ref = _crop(align.image, align.map_box(ref.meter, ref.anchor))
         ref.meter_ref = _resize(ref.meter_ref, round(ref.meter[2]), round(ref.meter[3]))
         ref.meter_ref_id = meter_id
@@ -531,7 +560,7 @@ class LocalReader:
             return 0
         labels = digit_labels(value, integer_digits, decimal_digits)
         align = self.align(image)
-        if align is None or align.score < MIN_ALIGN_SCORE:
+        if align is None or align.score < SURE_ALIGN_SCORE:
             return 0
         try:
             cells = self._cells(align, len(labels))

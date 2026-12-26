@@ -178,10 +178,10 @@ class GasMeterReaderPanel extends HTMLElement {
     });
   }
 
-  async _setMeterId(meterId) {
+  async _setMeterId(meterId, sameModel) {
     const p = this.profile;
     await this._run(async () => {
-      await this._ws("set_meter_id", { entry_id: p.entry_id, meter_id: meterId });
+      await this._ws("set_meter_id", { entry_id: p.entry_id, meter_id: meterId, same_model: sameModel });
       this._message = { text: `Meter id changed to ${meterId}.` };
     });
   }
@@ -198,7 +198,9 @@ class GasMeterReaderPanel extends HTMLElement {
     const p = this.profile;
     await this._run(async () => {
       await this._ws("learning", { entry_id: p.entry_id, action });
-      this._message = { text: action === "forget" ? "Learned digits deleted." : "Learned from past readings." };
+      this._message = {
+        text: { forget: "Learned digits deleted.", relearn: "Learned from past readings.", keep_calibration: "Calibration kept for the new meter." }[action],
+      };
     });
   }
 
@@ -409,7 +411,8 @@ class GasMeterReaderPanel extends HTMLElement {
             ${maybeNewMeter && !r.detected_meter_id ? `
             <div class="row">
               <input class="newmeter" data-record="${esc(r.id)}" placeholder="New meter id, if it was replaced">
-              <button class="flat" data-act="new-meter" data-record="${esc(r.id)}" ${busy}>Save as new meter</button>
+              <button class="flat" data-act="new-meter" data-same="1" data-record="${esc(r.id)}" ${busy}>New meter, same model</button>
+              <button class="flat" data-act="new-meter" data-same="0" data-record="${esc(r.id)}" ${busy}>New meter, different model</button>
             </div>` : ""}
           </div>
         </div>`;
@@ -417,6 +420,7 @@ class GasMeterReaderPanel extends HTMLElement {
       .join("");
 
     return `
+      ${this._recalibrateBanner(p, busy)}
       <div class="card stats">
         <div><div class="sub">Reading</div><div class="big">${fmtValue(last?.value)} <small>m³</small></div><div class="sub">${esc(fmtTime(last?.taken_at))}</div></div>
         <div><div class="sub">Meter id</div><div class="big">${esc(p.meter_id || "—")}</div><div class="sub">since ${esc(fmtTime(p.meters.at(-1)?.since))} · ${esc(ENGINE_LABELS[p.engine] || p.engine)}</div></div>
@@ -450,14 +454,34 @@ class GasMeterReaderPanel extends HTMLElement {
       ${this.isAdmin ? `
       <div class="card">
         <h2>Meter replaced?</h2>
-        <p class="sub">Enter the new meter's id. Earlier readings stay with the old meter.</p>
+        <p class="sub">Enter the new meter's id. Earlier readings stay with the old meter. Untick "same model" if the new meter looks different: the built-in reader then forgets the learned digits and learns again.</p>
         <div class="row">
           <input id="meterid" placeholder="New meter id" value="">
+          <label class="check"><input type="checkbox" id="samemodel" checked> Same model as before</label>
           <button data-act="meterid" ${busy}>Change meter id</button>
           <button class="flat" data-act="remind" ${busy}>Send test reminder</button>
         </div>
         <p class="sub">Photos are saved in ${esc(p.storage_dir)}/YYYY/YYYY-MM/YYYY-MM-DD. Photos dropped in ${esc(p.inbox)} are read automatically.</p>
       </div>` : ""}`;
+  }
+
+  _recalibrateBanner(p, busy) {
+    if (!p.local?.recalibrate) return "";
+    const old = p.local.calibrated_for;
+    const haveNewPhoto = p.last_photo && p.last_photo.meter_id === p.meter_id;
+    const actions = haveNewPhoto
+      ? `<div class="row">
+          <button data-act="go-calibrate" ${busy}>Recalibrate on the latest photo</button>
+          <button class="flat" data-act="keep-cal" ${busy}>Same model, same place: keep calibration</button>
+        </div>`
+      : `<p class="sub">Take a photo of the new meter first (📷 Photo below), then recalibrate on it.</p>
+        <div class="row"><button class="flat" data-act="keep-cal" ${busy}>Same model, same place: keep calibration</button></div>`;
+    return `
+      <div class="card warn">
+        <h2>New meter ${esc(p.meter_id)}: recalibrate</h2>
+        <p class="sub">The built-in reader is still calibrated for meter ${esc(old)}. Draw the regions again on a photo of the new meter so its photos line up.</p>
+        ${actions}
+      </div>`;
   }
 
   _photoHint(p) {
@@ -501,6 +525,9 @@ class GasMeterReaderPanel extends HTMLElement {
       )
       .join("");
     return `
+      ${p.local?.recalibrate && p.last_photo?.meter_id !== p.meter_id
+        ? `<div class="card warn">The latest photo is of the old meter ${esc(p.last_photo?.meter_id)}. Upload a photo of the new meter ${esc(p.meter_id)} first, then calibrate on it.</div>`
+        : ""}
       <div class="card">
         <h2>Calibration</h2>
         <p class="sub">Choose a region, then drag a box over it on the photo. The reading box should hold all counter drums, including the red ones. Regions are kept as fractions of the photo, so keep shooting from about the same place.</p>
@@ -533,7 +560,13 @@ class GasMeterReaderPanel extends HTMLElement {
           <button class="flat" data-act="relearn" ${busy}>Learn from past readings</button>
           <button class="flat danger" data-act="forget" ${busy}>Forget learned digits</button>
         </div>
-        <p class="sub">Meter id check: ${p.local.meter_reference ? `compares the serial number area with meter ${esc(p.local.meter_reference)}` : "draw the meter id region to detect a replaced meter"}.</p>
+        <p class="sub">Meter id check: ${
+          p.local.meter_reference === p.meter_id
+            ? `compares the serial number area with meter ${esc(p.local.meter_reference)}`
+            : p.local.meter_reference
+              ? `off until you calibrate on a photo of meter ${esc(p.meter_id)}`
+              : "draw the meter id region to detect a replaced meter"
+        }. Learned digits come only from photos of the current meter.</p>
       </div>` : ""}`;
   }
 
@@ -594,15 +627,26 @@ class GasMeterReaderPanel extends HTMLElement {
           }
           case "new-meter": {
             const m = root.querySelector(`input.newmeter[data-record="${id}"]`)?.value?.trim();
-            return m ? this._resolve(id, { value: val() || null, new_meter_id: m }) : this._say("Enter the new meter id.", true);
+            const sameModel = btn.dataset.same === "1";
+            return m
+              ? this._resolve(id, { value: val() || null, new_meter_id: m, same_model: sameModel })
+              : this._say("Enter the new meter id.", true);
           }
+          case "go-calibrate":
+            this._tab = "calibrate";
+            this._cal = null;
+            this._calImage = null;
+            return this._refresh();
+          case "keep-cal":
+            return this._learning("keep_calibration");
           case "relearn":
             return this._learning("relearn");
           case "forget":
             return confirm("Forget all learned digits?") && this._learning("forget");
           case "meterid": {
             const v = root.querySelector("#meterid").value.trim();
-            return v ? this._setMeterId(v) : this._say("Enter the new meter id.", true);
+            const same = root.querySelector("#samemodel")?.checked ?? true;
+            return v ? this._setMeterId(v, same) : this._say("Enter the new meter id.", true);
           }
           case "remind":
             return this._sendReminder();
@@ -671,6 +715,9 @@ const STYLE = `
   .digits span { display:flex; flex-direction:column; align-items:center; min-width:34px; padding:4px; border-radius:6px; background:#43a04722; font-size:12px; }
   .digits span b { font-size:18px; }
   .digits span.missing { background:#ffa00033; }
+  .card.warn { border-left:4px solid var(--warning-color, #ffa000); }
+  .check { display:flex; align-items:center; gap:6px; }
+  .check input { display:inline; margin:0; }
   .radio { display:flex; align-items:center; gap:6px; padding:6px 10px; border-radius:8px; border:2px solid var(--c); }
   .canvas-wrap { width:100%; overflow:auto; margin:8px 0; }
   canvas { max-width:100%; touch-action:none; cursor:crosshair; border-radius:8px; display:block; }

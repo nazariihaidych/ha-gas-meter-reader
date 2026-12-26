@@ -383,3 +383,121 @@ async def test_type_digits_with_time(hass: HomeAssistant, media_dir: Path, hass_
     await ws.send_json({"id": 2, "type": f"{DOMAIN}/manual_reading", "entry_id": entry.entry_id,
                         "value": "1", "taken_at": "2999-01-01T00:00"})
     assert not (await ws.receive_json())["success"]
+
+
+
+async def _local_profile_with_learned_meter(hass, client, ws, entry):
+    """Calibrate and teach all ten digits on meter M100."""
+    from .meter_images import COUNTER, SERIAL, as_jpeg, meter_photo, region
+
+    first = await _upload(client, entry.entry_id, as_jpeg(meter_photo("01234567")))
+    await ws.send_json({
+        "id": 100, "type": f"{DOMAIN}/save_calibration", "entry_id": entry.entry_id,
+        "record_id": first["id"],
+        "calibration": {"integer_digits": 5, "decimal_digits": 3,
+                        "regions": {"reading": region(COUNTER), "meter_id": region(SERIAL, pad=10)}},
+    })
+    assert (await ws.receive_json())["success"]
+    await ws.send_json({"id": 101, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id,
+                        "record_id": first["id"], "value": "1234.567"})
+    assert (await ws.receive_json())["success"]
+    second = await _upload(client, entry.entry_id, as_jpeg(meter_photo("01289345", dx=8)))
+    await ws.send_json({"id": 102, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id,
+                        "record_id": second["id"], "value": "1289.345"})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+    assert all(entry.runtime_data.local.stats()["digits_learned"].values())
+
+
+async def _profile(ws, entry_id: str, msg_id: int) -> dict:
+    await ws.send_json({"id": msg_id, "type": f"{DOMAIN}/profiles"})
+    return next(p for p in (await ws.receive_json())["result"] if p["entry_id"] == entry_id)
+
+
+async def test_same_model_meter_keeps_calibration(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client
+) -> None:
+    """Meter replaced by the same model: its first photo lines up, nothing to redo."""
+    from .meter_images import as_jpeg, meter_photo
+
+    entry = await _setup(hass, ai=False)
+    client, ws = await hass_client(), await hass_ws_client(hass)
+    await _local_profile_with_learned_meter(hass, client, ws, entry)
+
+    await ws.send_json({"id": 201, "type": f"{DOMAIN}/set_meter_id", "entry_id": entry.entry_id,
+                        "meter_id": "M200", "same_model": True})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+    assert (await _profile(ws, entry.entry_id, 202))["local"]["recalibrate"]
+
+    rec = await _upload(client, entry.entry_id, as_jpeg(meter_photo("00000012", serial="SN 5550 1212", dx=10)))
+    assert rec["status"] == "ok", rec["reasons"]
+    assert rec["value"] == pytest.approx(0.012)
+    await hass.async_block_till_done()
+    local = (await _profile(ws, entry.entry_id, 203))["local"]
+    assert not local["recalibrate"]
+    assert local["calibrated_for"] == "M200"
+    assert local["meter_reference"] == "M200"
+
+
+async def test_different_model_meter_needs_recalibration(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client
+) -> None:
+    """A different-looking meter: digits forgotten, banner, recalibrate, learn only new photos."""
+    from .meter_images import OTHER_COUNTER, as_jpeg, meter_photo, region
+
+    entry = await _setup(hass, ai=False)
+    client, ws = await hass_client(), await hass_ws_client(hass)
+    await _local_profile_with_learned_meter(hass, client, ws, entry)
+    old_photos = [r["id"] for r in entry.runtime_data.records]
+
+    await ws.send_json({"id": 201, "type": f"{DOMAIN}/set_meter_id", "entry_id": entry.entry_id,
+                        "meter_id": "BK-777", "same_model": False})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+    local = (await _profile(ws, entry.entry_id, 202))["local"]
+    assert local["recalibrate"]
+    assert not any(local["digits_learned"].values())
+
+    new = await _upload(client, entry.entry_id, as_jpeg(meter_photo("00012345", model="BK")))
+    assert new["status"] != "ok"
+    await ws.send_json({"id": 203, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id,
+                        "record_id": new["id"], "value": "12.345"})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+    # Its photo does not line up with the old meter's calibration: still asks.
+    local = (await _profile(ws, entry.entry_id, 204))["local"]
+    assert local["recalibrate"]
+    assert not any(local["digits_learned"].values())
+
+    await ws.send_json({
+        "id": 205, "type": f"{DOMAIN}/save_calibration", "entry_id": entry.entry_id,
+        "record_id": new["id"],
+        "calibration": {"regions": {"reading": region(OTHER_COUNTER), "meter_id": None}},
+    })
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done(wait_background_tasks=True)  # re-learning
+    local = (await _profile(ws, entry.entry_id, 206))["local"]
+    assert not local["recalibrate"]
+    assert local["calibrated_for"] == "BK777"
+    # Learned from the new meter's photo only: 0,1,2,3,4,5 seen; 6-9 only on old photos.
+    learned = local["digits_learned"]
+    assert all(learned[str(d)] for d in range(6))
+    assert not any(learned[str(d)] for d in (6, 7, 8, 9))
+    assert all(r["meter_id"] == "M100" for r in entry.runtime_data.records if r["id"] in old_photos)
+
+
+async def test_keep_calibration_action(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client
+) -> None:
+    entry = await _setup(hass, ai=False)
+    client, ws = await hass_client(), await hass_ws_client(hass)
+    await _local_profile_with_learned_meter(hass, client, ws, entry)
+    await hass.services.async_call(
+        DOMAIN, "set_meter_id", {"config_entry_id": entry.entry_id, "meter_id": "M300"}, blocking=True
+    )
+    assert (await _profile(ws, entry.entry_id, 201))["local"]["recalibrate"]
+    await ws.send_json({"id": 202, "type": f"{DOMAIN}/learning", "entry_id": entry.entry_id,
+                        "action": "keep_calibration"})
+    assert (await ws.receive_json())["success"]
+    assert not (await _profile(ws, entry.entry_id, 203))["local"]["recalibrate"]

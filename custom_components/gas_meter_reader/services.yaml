@@ -45,6 +45,10 @@ set_meter_id:
       required: true
       selector:
         text:
+    same_model:
+      default: true
+      selector:
+        boolean:
 
 send_reminder:
   fields:

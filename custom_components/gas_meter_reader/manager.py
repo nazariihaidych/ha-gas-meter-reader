@@ -327,7 +327,13 @@ class GasMeterProfile:
             "meters": self.data["meters"],
             "calibration": self.calibration,
             "engine": self.engine,
-            "local": self.local.stats(),
+            "local": {
+                **self.local.stats(),
+                # The meter was replaced and the calibration is still the old meter's.
+                "recalibrate": self.engine == ENGINE_LOCAL
+                and self.local.reference is not None
+                and not self.local.calibrated_for(self.meter_id),
+            },
             "ai_task_entity": self.option(CONF_AI_TASK_ENTITY, None),
             "storage_dir": str(self.house_root),
             "inbox": str(self.inbox),
@@ -401,7 +407,7 @@ class GasMeterProfile:
             self.records.append(rec)
             await self._async_save()
             if rec["status"] == STATUS_OK:
-                await self._async_learn(rec, loaded.image)
+                await self._async_after_accept(rec, loaded.image)
         self._async_updated()
         self._async_after_record(rec)
         return rec
@@ -555,7 +561,8 @@ class GasMeterProfile:
         if (
             self.engine != ENGINE_LOCAL
             or counts is None
-            or self.local.reference is None
+            or not self.local.calibrated_for(self.meter_id)
+            or rec.get("meter_id") != self.meter_id
             or rec.get("value") is None
             or not rec.get("path")
         ):
@@ -616,11 +623,14 @@ class GasMeterProfile:
         accept_meter_id: bool = False,
         reject: bool = False,
         new_meter_id: str | None = None,
+        same_model: bool = True,
     ) -> dict[str, Any]:
         """A person confirms, corrects or rejects a reading.
 
         accept_meter_id takes the id read from the photo as the new meter;
         new_meter_id records a replacement with an id the person typed.
+        same_model False means the new meter looks different: the learned
+        digits are dropped and the built-in reader needs a new calibration.
         """
         switched = False
         async with self._lock:
@@ -645,13 +655,10 @@ class GasMeterProfile:
                 rec["reasons"] = ["Confirmed by user"]
             rec["resolved_at"] = dt_util.now().isoformat()
             await self._async_save()
+        if switched and not same_model:
+            await self.hass.async_add_executor_job(self.local.forget_digits)
         if rec["status"] == STATUS_OK and rec.get("path"):
-            image = await self._async_load_image(rec)
-            if switched:
-                await self.hass.async_add_executor_job(
-                    self.local.set_meter_reference, image, self.meter_id
-                )
-            await self._async_learn(rec, image)
+            await self._async_after_accept(rec, None, switched and same_model)
         self._async_updated()
         self._async_after_record(rec)
         return rec
@@ -683,10 +690,49 @@ class GasMeterProfile:
         self._async_after_record(rec)
         return rec
 
-    async def async_set_meter_id(self, meter_id: str) -> None:
-        """Change the installed meter (the meter was replaced)."""
+    async def async_set_meter_id(self, meter_id: str, same_model: bool = True) -> None:
+        """Change the installed meter (the meter was replaced).
+
+        With a different model the learned digits are dropped. Either way the
+        built-in reader checks the next photo of the new meter: if it lines up
+        with the calibration, the calibration is kept, otherwise the panel asks
+        for a new one.
+        """
         await self._async_switch_meter(meter_id)
+        if not same_model:
+            await self.hass.async_add_executor_job(self.local.forget_digits)
         self._async_updated()
+
+    async def async_keep_calibration(self) -> None:
+        """The new meter sits where the old one was: keep the calibration."""
+        await self.hass.async_add_executor_job(self.local.adopt_meter, self.meter_id)
+        self._async_updated()
+
+    async def _async_after_accept(
+        self, rec: dict[str, Any], image: Any | None, new_meter: bool = False
+    ) -> None:
+        """After a photo reading is accepted: adopt a new meter, then learn."""
+        if self.engine != ENGINE_LOCAL or self.local.reference is None or not rec.get("path"):
+            return
+        if rec.get("meter_id") != self.meter_id:
+            return  # an old photo of a previous meter
+        try:
+            if image is None:
+                image = await self._async_load_image(rec)
+        except (OSError, HomeAssistantError) as err:
+            _LOGGER.warning("Could not open photo of reading %s: %s", rec["id"], err)
+            return
+        if new_meter or not self.local.calibrated_for(self.meter_id):
+            adopted = await self.hass.async_add_executor_job(
+                self.local.set_meter_reference, image, self.meter_id
+            )
+            if not adopted:
+                _LOGGER.info(
+                    "Photo of meter %s does not line up with the calibration;"
+                    " recalibrate on it", self.meter_id
+                )
+        if self.local.calibrated_for(self.meter_id):
+            await self._async_learn(rec, image)
 
     async def _async_switch_meter(self, meter_id: str) -> None:
         new_id = ph.normalize_meter_id(meter_id)
@@ -752,10 +798,10 @@ class GasMeterProfile:
         self._async_updated()
 
     async def async_relearn(self) -> int:
-        """Learn again from all accepted photos (after a new calibration)."""
+        """Learn again from the current meter's accepted photos (after a new calibration)."""
         count = 0
         for rec in list(self.records):
-            if rec["status"] == STATUS_OK and rec.get("path"):
+            if rec["status"] == STATUS_OK and rec.get("path") and rec.get("meter_id") == self.meter_id:
                 await self._async_learn(rec)
                 count += 1
         self._async_updated()

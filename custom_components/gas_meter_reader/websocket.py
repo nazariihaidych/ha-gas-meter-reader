@@ -133,6 +133,7 @@ async def ws_reprocess(hass: HomeAssistant, connection: websocket_api.ActiveConn
         vol.Optional("accept_meter_id", default=False): bool,
         vol.Optional("reject", default=False): bool,
         vol.Optional("new_meter_id"): vol.Any(None, str),
+        vol.Optional("same_model", default=True): bool,
     }
 )
 @websocket_api.async_response
@@ -148,6 +149,7 @@ async def ws_resolve(hass: HomeAssistant, connection: websocket_api.ActiveConnec
             msg["accept_meter_id"],
             msg["reject"],
             msg.get("new_meter_id") or None,
+            msg["same_model"],
         )
     except (HomeAssistantError, ValueError) as err:
         _error(connection, msg["id"], err)
@@ -189,6 +191,7 @@ async def ws_manual_reading(hass: HomeAssistant, connection: websocket_api.Activ
         vol.Required("type"): f"{DOMAIN}/set_meter_id",
         vol.Required("entry_id"): str,
         vol.Required("meter_id"): str,
+        vol.Optional("same_model", default=True): bool,
     }
 )
 @websocket_api.require_admin
@@ -197,7 +200,7 @@ async def ws_set_meter_id(hass: HomeAssistant, connection: websocket_api.ActiveC
     """Change the installed meter."""
     try:
         profile = get_profile(hass, msg["entry_id"])
-        await profile.async_set_meter_id(msg["meter_id"])
+        await profile.async_set_meter_id(msg["meter_id"], msg["same_model"])
     except HomeAssistantError as err:
         _error(connection, msg["id"], err)
         return
@@ -226,17 +229,19 @@ async def ws_send_reminder(hass: HomeAssistant, connection: websocket_api.Active
     {
         vol.Required("type"): f"{DOMAIN}/learning",
         vol.Required("entry_id"): str,
-        vol.Required("action"): vol.In(["relearn", "forget"]),
+        vol.Required("action"): vol.In(["relearn", "forget", "keep_calibration"]),
     }
 )
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_learning(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
-    """Learn again from all accepted photos, or forget the learned digits."""
+    """Re-learn, forget the learned digits, or keep the calibration for a new meter."""
     try:
         profile = get_profile(hass, msg["entry_id"])
         if msg["action"] == "forget":
             await profile.async_forget_digits()
+        elif msg["action"] == "keep_calibration":
+            await profile.async_keep_calibration()
         else:
             await profile.async_relearn()
     except HomeAssistantError as err:
