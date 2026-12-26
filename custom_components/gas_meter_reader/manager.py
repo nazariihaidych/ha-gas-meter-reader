@@ -202,6 +202,7 @@ class GasMeterProfile:
             "records": stored.get("records") or [],
             "meters": stored.get("meters") or [],
             "last_reminder": stored.get("last_reminder"),
+            "recalibrate_required": bool(stored.get("recalibrate_required")),
         }
         if not self.data["meters"] and self.meter_id:
             self.data["meters"].append(
@@ -332,7 +333,10 @@ class GasMeterProfile:
                 # The meter was replaced and the calibration is still the old meter's.
                 "recalibrate": self.engine == ENGINE_LOCAL
                 and self.local.reference is not None
-                and not self.local.calibrated_for(self.meter_id),
+                and (
+                    not self.local.calibrated_for(self.meter_id)
+                    or bool(self.data.get("recalibrate_required"))
+                ),
             },
             "ai_task_entity": self.option(CONF_AI_TASK_ENTITY, None),
             "storage_dir": str(self.house_root),
@@ -656,7 +660,7 @@ class GasMeterProfile:
             rec["resolved_at"] = dt_util.now().isoformat()
             await self._async_save()
         if switched and not same_model:
-            await self.hass.async_add_executor_job(self.local.forget_digits)
+            await self._async_mark_different_model()
         if rec["status"] == STATUS_OK and rec.get("path"):
             await self._async_after_accept(rec, None, switched and same_model)
         self._async_updated()
@@ -700,12 +704,24 @@ class GasMeterProfile:
         """
         await self._async_switch_meter(meter_id)
         if not same_model:
-            await self.hass.async_add_executor_job(self.local.forget_digits)
+            await self._async_mark_different_model()
         self._async_updated()
+
+    async def _async_mark_different_model(self) -> None:
+        """A different-looking meter: forget its digits, wait for a new calibration.
+
+        Until then nothing is adopted automatically: another model can line up
+        with the old calibration well enough to fool the alignment.
+        """
+        await self.hass.async_add_executor_job(self.local.forget_digits)
+        self.data["recalibrate_required"] = True
+        await self._async_save()
 
     async def async_keep_calibration(self) -> None:
         """The new meter sits where the old one was: keep the calibration."""
         await self.hass.async_add_executor_job(self.local.adopt_meter, self.meter_id)
+        self.data["recalibrate_required"] = False
+        await self._async_save()
         self._async_updated()
 
     async def _async_after_accept(
@@ -722,6 +738,8 @@ class GasMeterProfile:
         except (OSError, HomeAssistantError) as err:
             _LOGGER.warning("Could not open photo of reading %s: %s", rec["id"], err)
             return
+        if self.data.get("recalibrate_required"):
+            return  # learned after the new calibration, which re-learns these photos
         if new_meter or not self.local.calibrated_for(self.meter_id):
             counts = self._digit_counts() or (0, 0)
             adopted = await self.hass.async_add_executor_job(
@@ -790,6 +808,8 @@ class GasMeterProfile:
                 except ValueError as err:
                     raise HomeAssistantError(str(err)) from err
         self.data["calibration"] = merged
+        if self.local.calibrated_for(self.meter_id):
+            self.data["recalibrate_required"] = False
         await self._async_save()
         self._async_updated()
         if self.engine == ENGINE_LOCAL and self.local.reference is not None:

@@ -44,17 +44,23 @@ EDGE_PAD = 0.4
 LEARN_AGREE_SCORE = 0.6  # a known digit on a confirmed photo must match at least this
 # A cell that matches another known digit this well is that digit: the typed value
 # has a typo there, so the cell is not learned under the typed label.
-LOOKS_LIKE_OTHER = 0.92
-DIGIT_W, DIGIT_H = 20, 32
-SLACK = 2  # px of shift tolerance when matching a digit
+LOOKS_LIKE_OTHER = 0.9
+# For a digit not learned yet, only a near-identical match to another digit counts
+# as a typo: a new digit must never be blocked from being learned.
+LOOKS_IDENTICAL = 0.97
+DIGIT_W, DIGIT_H = 28, 44
+SLACK = 1  # px of shift tolerance when matching a digit
+# Only the middle band of a drum is compared: the edges show parts of the next
+# digits, which made 6 and 0 (or 5 and 6) look alike on real meters.
+BAND_TOP, BAND_BOTTOM, BAND_INSET = 0.15, 0.85, 0.08
 CELL_INSET = 0.06  # trimmed from each side of a drum cell
 MAX_PER_LABEL = 40
 NOVELTY = 0.97  # a sample this similar to a known one adds nothing
 
 MIN_ALIGN_SCORE = 0.5  # below this the counter is "not found"; a mistake only means review
-# Learning or keeping a calibration for a new meter needs a clear match: a different
-# meter model can still line up at about 0.5, same-model photos are above 0.8.
-SURE_ALIGN_SCORE = 0.7
+# Learning or keeping a calibration for a new meter needs a clear match: on real
+# photos another meter model lined up at up to 0.71, the same meter at 0.91+.
+SURE_ALIGN_SCORE = 0.8
 DIGIT_MIN_SCORE = 0.70
 DIGIT_MIN_MARGIN = 0.04
 ROLL_MIN_SCORE = 0.55  # both halves of a turning drum must match at least this
@@ -226,6 +232,11 @@ class DigitModel:
     @staticmethod
     def windows(cell: np.ndarray) -> np.ndarray:
         """Shifted DIGIT_H x DIGIT_W views of a slightly larger cell."""
+        h, w = cell.shape
+        cell = cell[
+            int(h * BAND_TOP) : max(int(h * BAND_TOP) + 2, int(h * BAND_BOTTOM)),
+            int(w * BAND_INSET) : max(int(w * BAND_INSET) + 2, int(w * (1 - BAND_INSET))),
+        ]
         big = _contrast(_resize(cell, DIGIT_W + 2 * SLACK, DIGIT_H + 2 * SLACK))
         views = [
             big[dy : dy + DIGIT_H, dx : dx + DIGIT_W]
@@ -297,7 +308,8 @@ class LocalReader:
         digits = self.folder / _DIGITS
         if digits.is_file():
             with np.load(digits, allow_pickle=False) as d:
-                self.model = DigitModel(d["x"], d["y"])
+                if d["x"].shape[1:] == (DIGIT_H, DIGIT_W):
+                    self.model = DigitModel(d["x"], d["y"])
 
     def _save_reference(self) -> None:
         ref = self.reference
@@ -611,7 +623,11 @@ class LocalReader:
         for cell, label in zip(cells, labels, strict=True):
             scores = self.model.scores(cell)
             other = max(float(scores[d]) for d in range(10) if d != label)
-            if other >= LOOKS_LIKE_OTHER and other > float(scores[label]) + 0.05:
+            if self.model.counts()[label]:
+                typo = other >= LOOKS_LIKE_OTHER and other > float(scores[label]) + 0.05
+            else:
+                typo = other >= LOOKS_IDENTICAL
+            if typo:
                 continue
             added += self.model.add(cell, label)
         if added:

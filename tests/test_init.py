@@ -501,3 +501,31 @@ async def test_keep_calibration_action(
                         "action": "keep_calibration"})
     assert (await ws.receive_json())["success"]
     assert not (await _profile(ws, entry.entry_id, 203))["local"]["recalibrate"]
+
+
+async def test_different_model_never_adopts_automatically(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client
+) -> None:
+    """Even a photo that lines up well does not replace an explicit recalibration."""
+    from .meter_images import as_jpeg, meter_photo
+
+    entry = await _setup(hass, ai=False)
+    client, ws = await hass_client(), await hass_ws_client(hass)
+    await _local_profile_with_learned_meter(hass, client, ws, entry)
+    await ws.send_json({"id": 300, "type": f"{DOMAIN}/set_meter_id", "entry_id": entry.entry_id,
+                        "meter_id": "M900", "same_model": False})
+    assert (await ws.receive_json())["success"]
+
+    rec = await _upload(client, entry.entry_id, as_jpeg(meter_photo("00000042", serial="SN 9")))
+    await ws.send_json({"id": 301, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id,
+                        "record_id": rec["id"], "value": "0.42"})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+    local = (await _profile(ws, entry.entry_id, 302))["local"]
+    assert local["recalibrate"]
+    assert not any(local["digits_learned"].values())
+
+    await ws.send_json({"id": 303, "type": f"{DOMAIN}/learning", "entry_id": entry.entry_id,
+                        "action": "keep_calibration"})
+    assert (await ws.receive_json())["success"]
+    assert not (await _profile(ws, entry.entry_id, 304))["local"]["recalibrate"]
