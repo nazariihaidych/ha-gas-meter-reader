@@ -1,0 +1,808 @@
+"""One gas meter profile: a house gas id, its current meter, photos and readings."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+import copy
+from datetime import datetime, timedelta
+import logging
+from pathlib import Path
+import shutil
+import time
+from typing import Any
+import uuid
+
+from homeassistant.components import persistent_notification
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import (
+    async_track_time_change,
+    async_track_time_interval,
+)
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from . import photo as ph
+from .const import (
+    ALLOWED_EXTENSIONS,
+    CONF_AI_TASK_ENTITY,
+    CONF_AUTO_SWITCH_METER,
+    CONF_HOUSE_ID,
+    CONF_MAX_DAILY_CONSUMPTION,
+    CONF_METER_ID,
+    CONF_NOTIFY_SERVICES,
+    CONF_PERSISTENT_NOTIFICATION,
+    CONF_PROFILE_NAME,
+    CONF_REMINDER_ENABLED,
+    CONF_REMINDER_INTERVAL_DAYS,
+    CONF_REMINDER_REPEAT_DAYS,
+    CONF_REMINDER_TIME,
+    CONF_STORAGE_DIR,
+    CONF_USE_EXIF_TIME,
+    DEFAULT_AUTO_SWITCH_METER,
+    DEFAULT_CALIBRATION,
+    DEFAULT_MAX_DAILY_CONSUMPTION,
+    DEFAULT_PERSISTENT_NOTIFICATION,
+    DEFAULT_REMINDER_ENABLED,
+    DEFAULT_REMINDER_INTERVAL_DAYS,
+    DEFAULT_REMINDER_REPEAT_DAYS,
+    DEFAULT_REMINDER_TIME,
+    DEFAULT_USE_EXIF_TIME,
+    DOMAIN,
+    INBOX_DIR,
+    INBOX_SCAN_INTERVAL_SECONDS,
+    MAX_RECORDS,
+    PANEL_URL,
+    PENDING_STATUSES,
+    REGION_METER_ID,
+    REGION_READING,
+    REGIONS,
+    SIGNAL_UPDATED,
+    STATUS_AWAITING_MANUAL,
+    STATUS_METER_MISMATCH,
+    STATUS_OCR_FAILED,
+    STATUS_OK,
+    STATUS_REJECTED,
+    STORAGE_SUBDIR,
+    STORE_VERSION,
+    WORK_DIR,
+)
+from .ocr import Attachment, OcrResult, async_read_with_ai_task, judge_reading
+
+_LOGGER = logging.getLogger(__name__)
+
+# Photos for the model: big enough for small serial numbers, small enough to be cheap.
+_FULL_PHOTO_MAX_SIDE = 1600
+_CROP_MAX_SIDE = 1200
+_STORED_PHOTO_MAX_SIDE = 3000
+
+
+def default_storage_dir(hass: HomeAssistant) -> str:
+    """Default storage root: <first media dir>/gas_meter_reader."""
+    media_dirs = hass.config.media_dirs or {"local": hass.config.path("media")}
+    base = media_dirs.get("local") or next(iter(media_dirs.values()))
+    return str(Path(base) / STORAGE_SUBDIR)
+
+
+def media_source_id(hass: HomeAssistant, path: Path) -> str | None:
+    """media-source:// id of a file inside one of the media dirs, else None."""
+    resolved = path.resolve()
+    for key, folder in (hass.config.media_dirs or {}).items():
+        try:
+            rel = resolved.relative_to(Path(folder).resolve())
+        except ValueError:
+            continue
+        return f"media-source://media_source/{key}/{rel.as_posix()}"
+    return None
+
+
+class GasMeterProfile:
+    """State and behaviour of one profile (one config entry)."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        """Set up the profile; call async_load before use."""
+        self.hass = hass
+        self.entry = entry
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORE_VERSION, f"{DOMAIN}.{entry.entry_id}"
+        )
+        self.data: dict[str, Any] = {}
+        self._lock = asyncio.Lock()
+        self._unsubs: list[Callable[[], None]] = []
+        self._inbox_busy = False
+
+    # ----------------------------------------------------------------- settings
+
+    def option(self, key: str, default: Any) -> Any:
+        """Option value, falling back to entry data, then the default."""
+        if key in self.entry.options:
+            return self.entry.options[key]
+        return self.entry.data.get(key, default)
+
+    @property
+    def entry_id(self) -> str:
+        """Config entry id."""
+        return self.entry.entry_id
+
+    @property
+    def house_id(self) -> str:
+        """Gas account / house id this profile belongs to."""
+        return str(self.entry.data[CONF_HOUSE_ID])
+
+    @property
+    def name(self) -> str:
+        """Display name."""
+        return str(self.entry.data.get(CONF_PROFILE_NAME) or f"Gas {self.house_id}")
+
+    @property
+    def meter_id(self) -> str:
+        """Id of the meter currently installed."""
+        return ph.normalize_meter_id(self.option(CONF_METER_ID, ""))
+
+    @property
+    def storage_root(self) -> Path:
+        """Root folder for all profiles' photos."""
+        return Path(self.option(CONF_STORAGE_DIR, "") or default_storage_dir(self.hass))
+
+    @property
+    def house_root(self) -> Path:
+        """Folder of this house's photos."""
+        return self.storage_root / ph.safe_component(self.house_id)
+
+    @property
+    def inbox(self) -> Path:
+        """Drop photos here (for example with Media > Upload) to have them read."""
+        return self.house_root / INBOX_DIR
+
+    @property
+    def work_dir(self) -> Path:
+        """Scratch folder for image crops sent to the model."""
+        return self.storage_root / WORK_DIR / self.entry_id
+
+    @property
+    def calibration(self) -> dict[str, Any]:
+        """Rotation, crop regions and digit counts."""
+        return self.data["calibration"]
+
+    @property
+    def records(self) -> list[dict[str, Any]]:
+        """All readings, oldest first."""
+        return self.data["records"]
+
+    # ---------------------------------------------------------------- lifecycle
+
+    async def async_load(self) -> None:
+        """Load stored state and start timers."""
+        stored = await self._store.async_load() or {}
+        calibration = copy.deepcopy(DEFAULT_CALIBRATION)
+        calibration.update(stored.get("calibration") or {})
+        calibration["regions"] = {
+            **DEFAULT_CALIBRATION["regions"],
+            **(calibration.get("regions") or {}),
+        }
+        self.data = {
+            "calibration": calibration,
+            "records": stored.get("records") or [],
+            "meters": stored.get("meters") or [],
+            "last_reminder": stored.get("last_reminder"),
+        }
+        if not self.data["meters"] and self.meter_id:
+            self.data["meters"].append(
+                {"meter_id": self.meter_id, "since": dt_util.now().isoformat()}
+            )
+            await self._async_save()
+        await self.hass.async_add_executor_job(self._make_folders)
+        self._start_timers()
+
+    def _make_folders(self) -> None:
+        self.inbox.mkdir(parents=True, exist_ok=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+
+    def _start_timers(self) -> None:
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs = []
+        reminder_at = dt_util.parse_time(
+            str(self.option(CONF_REMINDER_TIME, DEFAULT_REMINDER_TIME))
+        ) or dt_util.parse_time(DEFAULT_REMINDER_TIME)
+        assert reminder_at is not None
+        self._unsubs.append(
+            async_track_time_change(
+                self.hass,
+                self._async_reminder_tick,
+                hour=reminder_at.hour,
+                minute=reminder_at.minute,
+                second=0,
+            )
+        )
+        self._unsubs.append(
+            async_track_time_interval(
+                self.hass,
+                self._async_scan_inbox,
+                timedelta(seconds=INBOX_SCAN_INTERVAL_SECONDS),
+            )
+        )
+
+    async def async_options_updated(self) -> None:
+        """Options changed: record a meter replacement and restart timers."""
+        meters = self.data["meters"]
+        if self.meter_id and (not meters or meters[-1]["meter_id"] != self.meter_id):
+            meters.append({"meter_id": self.meter_id, "since": dt_util.now().isoformat()})
+            await self._async_save()
+        await self.hass.async_add_executor_job(self._make_folders)
+        self._start_timers()
+        self._async_updated()
+
+    @callback
+    def async_unload(self) -> None:
+        """Stop timers."""
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs = []
+
+    async def _async_save(self) -> None:
+        if len(self.records) > MAX_RECORDS:
+            del self.records[: len(self.records) - MAX_RECORDS]
+        await self._store.async_save(self.data)
+
+    @callback
+    def _async_updated(self) -> None:
+        async_dispatcher_send(self.hass, SIGNAL_UPDATED.format(self.entry_id))
+
+    # ------------------------------------------------------------------ queries
+
+    def record(self, record_id: str) -> dict[str, Any]:
+        """A record by id."""
+        for rec in self.records:
+            if rec["id"] == record_id:
+                return rec
+        raise HomeAssistantError(f"No reading with id {record_id}")
+
+    @property
+    def last_accepted(self) -> dict[str, Any] | None:
+        """Latest accepted reading by photo time."""
+        accepted = [r for r in self.records if r["status"] == STATUS_OK]
+        return max(accepted, key=lambda r: r["taken_at"]) if accepted else None
+
+    @property
+    def last_photo(self) -> dict[str, Any] | None:
+        """Latest photo that was not rejected, by photo time."""
+        photos = [
+            r for r in self.records if r.get("path") and r["status"] != STATUS_REJECTED
+        ]
+        return max(photos, key=lambda r: r["taken_at"]) if photos else None
+
+    @property
+    def latest_record(self) -> dict[str, Any] | None:
+        """Most recently added record."""
+        return self.records[-1] if self.records else None
+
+    @property
+    def pending(self) -> list[dict[str, Any]]:
+        """Records waiting for a person to confirm or correct."""
+        return [r for r in self.records if r["status"] in PENDING_STATUSES]
+
+    def _previous_accepted(
+        self, meter_id: str, before: str, exclude_id: str | None = None
+    ) -> dict[str, Any] | None:
+        candidates = [
+            r
+            for r in self.records
+            if r["status"] == STATUS_OK
+            and r["id"] != exclude_id
+            and ph.normalize_meter_id(r.get("meter_id")) == meter_id
+            and r["taken_at"] <= before
+        ]
+        return max(candidates, key=lambda r: r["taken_at"]) if candidates else None
+
+    def abs_path(self, rec: dict[str, Any]) -> Path | None:
+        """Absolute path of a record's photo."""
+        return self.storage_root / rec["path"] if rec.get("path") else None
+
+    def summary(self) -> dict[str, Any]:
+        """State for the panel."""
+        last = self.last_accepted
+        return {
+            "entry_id": self.entry_id,
+            "name": self.name,
+            "house_id": self.house_id,
+            "meter_id": self.meter_id,
+            "meters": self.data["meters"],
+            "calibration": self.calibration,
+            "ai_task_entity": self.option(CONF_AI_TASK_ENTITY, None),
+            "storage_dir": str(self.house_root),
+            "inbox": str(self.inbox),
+            "last_reading": last,
+            "last_photo": self.last_photo,
+            "pending": self.pending,
+            "reminder": {
+                "enabled": self.option(CONF_REMINDER_ENABLED, DEFAULT_REMINDER_ENABLED),
+                "interval_days": self.option(
+                    CONF_REMINDER_INTERVAL_DAYS, DEFAULT_REMINDER_INTERVAL_DAYS
+                ),
+                "time": self.option(CONF_REMINDER_TIME, DEFAULT_REMINDER_TIME),
+                "next_due": self._next_due(),
+            },
+        }
+
+    def history(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Newest records first."""
+        return sorted(self.records, key=lambda r: r["taken_at"], reverse=True)[:limit]
+
+    # --------------------------------------------------------------- processing
+
+    def _taken_at(self, exif_time: datetime | None) -> datetime:
+        now = dt_util.now()
+        if exif_time and self.option(CONF_USE_EXIF_TIME, DEFAULT_USE_EXIF_TIME):
+            local = exif_time.replace(tzinfo=dt_util.get_default_time_zone())
+            # A camera with a wrong clock must not file a photo years away.
+            if now - timedelta(days=366) <= local <= now + timedelta(hours=1):
+                return local
+        return now
+
+    async def async_process_photo(
+        self, data: bytes, source: str, original_name: str | None = None
+    ) -> dict[str, Any]:
+        """Store a new photo, read it and record the result."""
+        async with self._lock:
+            try:
+                loaded = await self.hass.async_add_executor_job(ph.load_photo, data)
+            except Exception as err:
+                raise HomeAssistantError(f"Not a readable image: {err}") from err
+            taken_at = self._taken_at(loaded.exif_time)
+            ocr = await self._async_ocr(loaded.image)
+            rec: dict[str, Any] = {
+                "id": uuid.uuid4().hex,
+                "taken_at": taken_at.isoformat(),
+                "uploaded_at": dt_util.now().isoformat(),
+                "source": source,
+                "original_name": original_name,
+                "meter_id": self.meter_id,
+                "detected_meter_id": ocr.meter_id if ocr else "",
+                "value": ocr.value if ocr else None,
+                "manual": False,
+                "ocr": ocr.as_dict() if ocr else None,
+            }
+            self._judge(rec, ocr)
+            if rec["status"] == STATUS_METER_MISMATCH and self.option(
+                CONF_AUTO_SWITCH_METER, DEFAULT_AUTO_SWITCH_METER
+            ):
+                await self._async_switch_meter(rec["detected_meter_id"])
+                rec["meter_id"] = self.meter_id
+                self._judge(rec, ocr)
+                rec["reasons"].insert(0, "Meter id changed automatically")
+
+            name_id = rec["detected_meter_id"] or self.meter_id
+            final = await self.hass.async_add_executor_job(
+                self._store_photo, loaded.image, taken_at, name_id
+            )
+            rec["path"] = final.relative_to(self.storage_root).as_posix()
+            self.records.append(rec)
+            await self._async_save()
+        self._async_updated()
+        self._async_after_record(rec)
+        return rec
+
+    def _store_photo(self, image: Any, taken_at: datetime, meter_id: str) -> Path:
+        folder = self.storage_root / ph.photo_relative_dir(self.house_id, taken_at)
+        path = ph.unique_path(folder / ph.photo_filename(taken_at, meter_id))
+        ph.write_bytes(path, ph.encode_jpeg(image, _STORED_PHOTO_MAX_SIDE, quality=92))
+        return path
+
+    def _judge(self, rec: dict[str, Any], ocr: OcrResult | None) -> None:
+        if ocr is None:
+            rec["status"] = STATUS_AWAITING_MANUAL
+            rec["reasons"] = ["No AI Task entity is set: enter the reading by hand"]
+            return
+        prev = self._previous_accepted(rec["meter_id"], rec["taken_at"], rec["id"])
+        verdict = judge_reading(
+            ocr,
+            rec["meter_id"],
+            prev["value"] if prev else None,
+            datetime.fromisoformat(prev["taken_at"]) if prev else None,
+            datetime.fromisoformat(rec["taken_at"]),
+            float(
+                self.option(CONF_MAX_DAILY_CONSUMPTION, DEFAULT_MAX_DAILY_CONSUMPTION)
+            ),
+        )
+        rec["status"] = verdict.status
+        rec["reasons"] = verdict.reasons
+
+    def _prepare_attachments(self, image: Any) -> list[tuple[Path, str]]:
+        """Write the images for the model; returns (path, description) pairs."""
+        cal = self.calibration
+        upright = ph.rotate(image, cal.get("rotation", 0))
+        token = uuid.uuid4().hex[:8]
+        out: list[tuple[Path, str]] = []
+        regions = cal.get("regions") or {}
+        if ph.valid_region(regions.get(REGION_READING)):
+            path = self.work_dir / f"{token}_reading.jpg"
+            ph.write_bytes(
+                path,
+                ph.encode_jpeg(
+                    ph.crop_region(upright, regions[REGION_READING]), _CROP_MAX_SIDE
+                ),
+            )
+            out.append((path, "A close-up of the counter digits (the reading)."))
+        if ph.valid_region(regions.get(REGION_METER_ID)):
+            path = self.work_dir / f"{token}_meter_id.jpg"
+            ph.write_bytes(
+                path,
+                ph.encode_jpeg(
+                    ph.crop_region(upright, regions[REGION_METER_ID]), _CROP_MAX_SIDE
+                ),
+            )
+            out.append((path, "A close-up of the meter serial number (meter id)."))
+        if len(out) < len(REGIONS):
+            path = self.work_dir / f"{token}_full.jpg"
+            ph.write_bytes(path, ph.encode_jpeg(upright, _FULL_PHOTO_MAX_SIDE))
+            out.append(
+                (path, "The whole meter, for anything the close-ups do not show.")
+            )
+        return out
+
+    async def _async_ocr(self, image: Any) -> OcrResult | None:
+        """Read the image with the AI Task entity, or None in manual mode."""
+        entity_id = self.option(CONF_AI_TASK_ENTITY, None)
+        if not entity_id:
+            return None
+        files: list[tuple[Path, str]] = []
+        try:
+            files = await self.hass.async_add_executor_job(
+                self._prepare_attachments, image
+            )
+            attachments = []
+            for path, description in files:
+                media_id = media_source_id(self.hass, path)
+                if media_id is None:
+                    return OcrResult(
+                        errors=[
+                            f"Storage folder {self.storage_root} is not inside a media"
+                            " folder, so the AI Task cannot see the photo"
+                        ]
+                    )
+                attachments.append(Attachment(media_id, description))
+            cal = self.calibration
+            return await async_read_with_ai_task(
+                self.hass,
+                entity_id,
+                attachments,
+                cal.get("integer_digits") or None,
+                int(cal.get("decimal_digits") or 0),
+                str(cal.get("meter_id_hint") or ""),
+                self.meter_id,
+            )
+        except HomeAssistantError as err:
+            _LOGGER.warning("Reading the gas meter photo failed: %s", err)
+            return OcrResult(errors=[str(err)])
+        except Exception as err:
+            _LOGGER.exception("Unexpected error reading the gas meter photo")
+            return OcrResult(errors=[f"Unexpected error: {err}"])
+        finally:
+            if files:
+                await self.hass.async_add_executor_job(
+                    _unlink_all, [p for p, _ in files]
+                )
+
+    async def async_reprocess(
+        self, record_id: str, commit: bool
+    ) -> dict[str, Any]:
+        """Read a stored photo again with the current calibration."""
+        rec = self.record(record_id)
+        path = self.abs_path(rec)
+        if path is None:
+            raise HomeAssistantError("This reading has no photo")
+        data = await self.hass.async_add_executor_job(path.read_bytes)
+        loaded = await self.hass.async_add_executor_job(ph.load_photo, data)
+        ocr = await self._async_ocr(loaded.image)
+        if ocr is None:
+            raise HomeAssistantError("Set an AI Task entity in the profile options first")
+        trial = {**rec, "meter_id": self.meter_id, "detected_meter_id": ocr.meter_id}
+        trial["value"] = ocr.value
+        self._judge(trial, ocr)
+        if commit:
+            async with self._lock:
+                rec.update(
+                    {
+                        "meter_id": trial["meter_id"],
+                        "detected_meter_id": ocr.meter_id,
+                        "value": ocr.value,
+                        "manual": False,
+                        "ocr": ocr.as_dict(),
+                        "status": trial["status"],
+                        "reasons": trial["reasons"],
+                    }
+                )
+                await self._async_save()
+            self._async_updated()
+            self._async_after_record(rec)
+        return {**trial, "ocr": ocr.as_dict()}
+
+    async def async_resolve(
+        self,
+        record_id: str,
+        value: float | None = None,
+        accept_meter_id: bool = False,
+        reject: bool = False,
+    ) -> dict[str, Any]:
+        """A person confirms, corrects or rejects a reading."""
+        async with self._lock:
+            rec = self.record(record_id)
+            if reject:
+                rec["status"] = STATUS_REJECTED
+                rec["reasons"] = ["Rejected by user"]
+            else:
+                if accept_meter_id:
+                    detected = rec.get("detected_meter_id")
+                    if not detected:
+                        raise HomeAssistantError("No meter id was read from this photo")
+                    await self._async_switch_meter(detected)
+                    rec["meter_id"] = detected
+                if value is not None:
+                    rec["value"] = round(float(value), 6)
+                    rec["manual"] = True
+                if rec.get("value") is None:
+                    raise HomeAssistantError("Enter the reading before confirming it")
+                rec["status"] = STATUS_OK
+                rec["reasons"] = ["Confirmed by user"]
+            rec["resolved_at"] = dt_util.now().isoformat()
+            await self._async_save()
+        self._async_updated()
+        self._async_after_record(rec)
+        return rec
+
+    async def async_add_manual_reading(
+        self, value: float, taken_at: datetime | None = None
+    ) -> dict[str, Any]:
+        """Record a reading typed by a person, without a photo."""
+        when = dt_util.as_local(taken_at) if taken_at else dt_util.now()
+        rec = {
+            "id": uuid.uuid4().hex,
+            "taken_at": when.isoformat(),
+            "uploaded_at": dt_util.now().isoformat(),
+            "source": "manual",
+            "original_name": None,
+            "meter_id": self.meter_id,
+            "detected_meter_id": "",
+            "value": round(float(value), 6),
+            "manual": True,
+            "ocr": None,
+            "path": None,
+            "status": STATUS_OK,
+            "reasons": ["Entered by user"],
+        }
+        async with self._lock:
+            self.records.append(rec)
+            await self._async_save()
+        self._async_updated()
+        self._async_after_record(rec)
+        return rec
+
+    async def async_set_meter_id(self, meter_id: str) -> None:
+        """Change the installed meter (the meter was replaced)."""
+        await self._async_switch_meter(meter_id)
+        self._async_updated()
+
+    async def _async_switch_meter(self, meter_id: str) -> None:
+        new_id = ph.normalize_meter_id(meter_id)
+        if not new_id:
+            raise HomeAssistantError("Meter id is empty")
+        if new_id == self.meter_id:
+            return
+        # Updating options fires the update listener, which records the change.
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, CONF_METER_ID: new_id}
+        )
+        meters = self.data["meters"]
+        if not meters or meters[-1]["meter_id"] != new_id:
+            meters.append({"meter_id": new_id, "since": dt_util.now().isoformat()})
+            await self._async_save()
+
+    async def async_save_calibration(self, calibration: dict[str, Any]) -> None:
+        """Store new rotation, regions and digit counts."""
+        merged = copy.deepcopy(self.calibration)
+        for key in ("rotation", "integer_digits", "decimal_digits", "meter_id_hint"):
+            if key in calibration:
+                merged[key] = calibration[key]
+        for region in REGIONS:
+            if region in (calibration.get("regions") or {}):
+                value = calibration["regions"][region]
+                if value is not None and not ph.valid_region(value):
+                    raise HomeAssistantError(f"Region {region} is outside the photo")
+                merged["regions"][region] = value
+        self.data["calibration"] = merged
+        await self._async_save()
+        self._async_updated()
+
+    async def async_calibration_image(
+        self, record_id: str | None, rotation: int | None
+    ) -> bytes:
+        """Photo used to draw regions, rotated as the calibration says."""
+        rec = self.record(record_id) if record_id else self.last_photo
+        path = self.abs_path(rec) if rec else None
+        if path is None:
+            raise HomeAssistantError("Upload a photo first")
+        rot = self.calibration.get("rotation", 0) if rotation is None else rotation
+
+        def _render() -> bytes:
+            loaded = ph.load_photo(path.read_bytes())
+            return ph.encode_jpeg(ph.rotate(loaded.image, rot), _FULL_PHOTO_MAX_SIDE)
+
+        return await self.hass.async_add_executor_job(_render)
+
+    # ------------------------------------------------------------ notifications
+
+    def _notification_id(self, tag: str) -> str:
+        return f"{DOMAIN}_{self.entry_id}_{tag}"
+
+    async def async_notify(self, tag: str, title: str, message: str) -> None:
+        """Send a message to the persistent notifications and notify services."""
+        if self.option(CONF_PERSISTENT_NOTIFICATION, DEFAULT_PERSISTENT_NOTIFICATION):
+            persistent_notification.async_create(
+                self.hass,
+                f"{message}\n\n[Open the gas meter page](/{PANEL_URL})",
+                title,
+                self._notification_id(tag),
+            )
+        for service in self.option(CONF_NOTIFY_SERVICES, []) or []:
+            name = str(service).removeprefix("notify.")
+            if not self.hass.services.has_service("notify", name):
+                _LOGGER.warning("Notify service notify.%s does not exist", name)
+                continue
+            try:
+                await self.hass.services.async_call(
+                    "notify",
+                    name,
+                    {
+                        "title": title,
+                        "message": message,
+                        "data": {
+                            "url": f"/{PANEL_URL}",
+                            "clickAction": f"/{PANEL_URL}",
+                            "tag": self._notification_id(tag),
+                        },
+                    },
+                    blocking=True,
+                )
+            except HomeAssistantError as err:
+                _LOGGER.warning("Sending the reminder with notify.%s failed: %s", name, err)
+
+    @callback
+    def _async_after_record(self, rec: dict[str, Any]) -> None:
+        """Clear or raise notifications after a record changes."""
+        if rec["status"] != STATUS_REJECTED and rec.get("path"):
+            persistent_notification.async_dismiss(
+                self.hass, self._notification_id("reminder")
+            )
+        if not self.pending:
+            persistent_notification.async_dismiss(
+                self.hass, self._notification_id("review")
+            )
+            return
+        if rec["status"] in PENDING_STATUSES:
+            reasons = "; ".join(rec.get("reasons") or [])
+            titles = {
+                STATUS_METER_MISMATCH: "Gas meter id changed?",
+                STATUS_OCR_FAILED: "Gas meter photo could not be read",
+                STATUS_AWAITING_MANUAL: "Enter the gas meter reading",
+            }
+            self.hass.async_create_task(
+                self.async_notify(
+                    "review",
+                    titles.get(rec["status"], "Check the gas meter reading"),
+                    f"{self.name}: {reasons}",
+                )
+            )
+
+    def _last_photo_time(self) -> datetime | None:
+        last = self.last_photo
+        return datetime.fromisoformat(last["taken_at"]) if last else None
+
+    def _next_due(self) -> str | None:
+        last = self._last_photo_time()
+        if last is None:
+            return None
+        days = int(self.option(CONF_REMINDER_INTERVAL_DAYS, DEFAULT_REMINDER_INTERVAL_DAYS))
+        return (last + timedelta(days=days)).isoformat()
+
+    def reminder_due(self, now: datetime) -> bool:
+        """Whether a reminder should go out now."""
+        if not self.option(CONF_REMINDER_ENABLED, DEFAULT_REMINDER_ENABLED):
+            return False
+        interval = int(
+            self.option(CONF_REMINDER_INTERVAL_DAYS, DEFAULT_REMINDER_INTERVAL_DAYS)
+        )
+        repeat = int(self.option(CONF_REMINDER_REPEAT_DAYS, DEFAULT_REMINDER_REPEAT_DAYS))
+        last = self._last_photo_time()
+        # Compare a little early so a photo taken at 19:00:05 counts at 19:00.
+        slack = timedelta(hours=1)
+        if last is not None and now - last < timedelta(days=interval) - slack:
+            return False
+        sent = self.data.get("last_reminder")
+        if sent and now - datetime.fromisoformat(sent) < timedelta(days=repeat) - slack:
+            return False
+        return True
+
+    async def _async_reminder_tick(self, now: datetime) -> None:
+        if self.reminder_due(dt_util.as_local(now)):
+            await self.async_send_reminder()
+
+    async def async_send_reminder(self) -> None:
+        """Ask for a new photo of the meter."""
+        last = self._last_photo_time()
+        since = f"Last photo: {last.strftime('%Y-%m-%d')}." if last else "No photo yet."
+        await self.async_notify(
+            "reminder",
+            "Time to photograph the gas meter",
+            f"{self.name} (meter {self.meter_id or '?'}). {since}"
+            " Open the gas meter page and upload a photo.",
+        )
+        self.data["last_reminder"] = dt_util.now().isoformat()
+        await self._async_save()
+
+    # -------------------------------------------------------------------- inbox
+
+    async def _async_scan_inbox(self, _now: datetime | None = None) -> None:
+        if self._inbox_busy:
+            return
+        self._inbox_busy = True
+        try:
+            files = await self.hass.async_add_executor_job(self._inbox_files)
+            for path in files:
+                await self._async_process_inbox_file(path)
+        finally:
+            self._inbox_busy = False
+
+    def _inbox_files(self) -> list[Path]:
+        if not self.inbox.is_dir():
+            return []
+        cutoff = time.time() - 5  # skip files still being written
+        return sorted(
+            p
+            for p in self.inbox.iterdir()
+            if p.is_file()
+            and p.suffix.lower() in ALLOWED_EXTENSIONS
+            and p.stat().st_mtime < cutoff
+        )
+
+    async def _async_process_inbox_file(self, path: Path) -> None:
+        try:
+            data = await self.hass.async_add_executor_job(path.read_bytes)
+            await self.async_process_photo(data, "inbox", path.name)
+        except Exception as err:  # noqa: BLE001 - one bad file must not stop the scan
+            _LOGGER.warning("Could not process %s: %s", path, err)
+            await self.hass.async_add_executor_job(_move_to_failed, path)
+            return
+        await self.hass.async_add_executor_job(_unlink_all, [path])
+
+
+def _unlink_all(paths: list[Path]) -> None:
+    for path in paths:
+        path.unlink(missing_ok=True)
+
+
+def _move_to_failed(path: Path) -> None:
+    failed = path.parent / "failed"
+    failed.mkdir(exist_ok=True)
+    shutil.move(str(path), str(ph.unique_path(failed / path.name)))
+
+
+def get_profile(hass: HomeAssistant, entry_id: str) -> GasMeterProfile:
+    """The loaded profile of a config entry, or raise."""
+    entry = hass.config_entries.async_get_entry(entry_id)
+    profile = getattr(entry, "runtime_data", None) if entry else None
+    if entry is None or entry.domain != DOMAIN or not isinstance(profile, GasMeterProfile):
+        raise ServiceValidationError(f"No loaded gas meter profile {entry_id}")
+    return profile
+
+
+def loaded_profiles(hass: HomeAssistant) -> list[GasMeterProfile]:
+    """All loaded profiles."""
+    return [
+        entry.runtime_data
+        for entry in hass.config_entries.async_loaded_entries(DOMAIN)
+        if isinstance(getattr(entry, "runtime_data", None), GasMeterProfile)
+    ]

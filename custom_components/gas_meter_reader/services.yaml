@@ -1,0 +1,55 @@
+process_photo:
+  fields:
+    config_entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: gas_meter_reader
+    file_path:
+      required: true
+      example: /media/gas_meter_reader/incoming/meter.jpg
+      selector:
+        text:
+    delete_source:
+      default: false
+      selector:
+        boolean:
+
+set_reading:
+  fields:
+    config_entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: gas_meter_reader
+    reading:
+      required: true
+      example: "01234.567"
+      selector:
+        text:
+    record_id:
+      selector:
+        text:
+    taken_at:
+      selector:
+        datetime:
+
+set_meter_id:
+  fields:
+    config_entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: gas_meter_reader
+    meter_id:
+      required: true
+      selector:
+        text:
+
+send_reminder:
+  fields:
+    config_entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: gas_meter_reader

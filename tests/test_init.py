@@ -1,0 +1,307 @@
+"""End-to-end tests: config flow, upload, review, inbox and reminders."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+import io
+import os
+from pathlib import Path
+import re
+from unittest.mock import AsyncMock, patch
+
+import aiohttp
+from PIL import Image
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from homeassistant.config_entries import SOURCE_USER
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
+
+from custom_components.gas_meter_reader.const import (
+    CONF_AI_TASK_ENTITY,
+    CONF_HOUSE_ID,
+    CONF_METER_ID,
+    CONF_PROFILE_NAME,
+    DOMAIN,
+)
+from custom_components.gas_meter_reader.ocr import OcrResult
+
+OCR = "custom_components.gas_meter_reader.manager.async_read_with_ai_task"
+
+
+def _jpeg(exif_time: str | None = None) -> bytes:
+    img = Image.new("RGB", (640, 480), "gray")
+    exif = Image.Exif()
+    if exif_time:
+        exif.get_ifd(0x8769)[0x9003] = exif_time
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", exif=exif.tobytes())
+    return buf.getvalue()
+
+
+async def _setup(hass: HomeAssistant, ai: bool = True) -> MockConfigEntry:
+    options = {CONF_METER_ID: "M100"}
+    if ai:
+        options[CONF_AI_TASK_ENTITY] = "ai_task.test"
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="H-1",
+        title="Home",
+        data={CONF_HOUSE_ID: "H-1", CONF_PROFILE_NAME: "Home", CONF_METER_ID: "M100"},
+        options=options,
+    )
+    entry.add_to_hass(hass)
+    assert await async_setup_component(hass, "http", {})
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+async def _upload(client, entry_id: str, data: bytes) -> dict:
+    form = aiohttp.FormData()
+    form.add_field("file", data, filename="IMG_1.jpg", content_type="image/jpeg")
+    resp = await client.post(f"/api/{DOMAIN}/upload/{entry_id}", data=form)
+    assert resp.status == 200, await resp.text()
+    return await resp.json()
+
+
+async def test_config_flow(hass: HomeAssistant, media_dir: Path) -> None:
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    assert result["type"] is FlowResultType.FORM
+    with patch("custom_components.gas_meter_reader.async_setup_entry", AsyncMock(return_value=True)):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_HOUSE_ID: "123456", CONF_METER_ID: "No 77-1"}
+        )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["title"] == "Gas 123456"
+    assert result["options"][CONF_METER_ID] == "NO771"
+
+    again = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    again = await hass.config_entries.flow.async_configure(
+        again["flow_id"], {CONF_HOUSE_ID: "123456", CONF_METER_ID: "X"}
+    )
+    assert again["type"] is FlowResultType.ABORT
+
+
+async def test_upload_reads_names_and_files_photo(
+    hass: HomeAssistant, media_dir: Path, hass_client
+) -> None:
+    entry = await _setup(hass)
+    client = await hass_client()
+    ocr = AsyncMock(return_value=OcrResult(value=1234.567, meter_id="M100", readable=True))
+    with patch(OCR, ocr):
+        rec = await _upload(client, entry.entry_id, _jpeg(exif_time="2026:01:02 03:04:05"))
+    await hass.async_block_till_done()
+
+    assert rec["status"] == "ok"
+    assert rec["path"] == "H-1/2026/2026-01/2026-01-02/2026-01-02_03-04-05_M100.jpg"
+    assert (media_dir / "gas_meter_reader" / rec["path"]).is_file()
+
+    # The model got media-source ids of files inside the media folder.
+    attachments = ocr.call_args.args[2]
+    assert attachments and all(
+        a.media_content_id.startswith("media-source://media_source/local/gas_meter_reader/.work/")
+        for a in attachments
+    )
+    # Crops are cleaned up afterwards.
+    work = media_dir / "gas_meter_reader" / ".work" / entry.entry_id
+    assert not any(work.iterdir())
+
+    state = hass.states.get("sensor.home_gas_reading")
+    assert state.state == "1234.567"
+    assert state.attributes["device_class"] == "gas"
+    assert state.attributes["state_class"] == "total_increasing"
+    assert state.attributes["unit_of_measurement"] == "m³"
+    assert hass.states.get("sensor.home_meter_id").state == "M100"
+    assert hass.states.get("sensor.home_reading_status").state == "ok"
+    assert hass.states.get("image.home_meter_photo") is not None
+
+    photo = await client.get(f"/api/{DOMAIN}/photo/{entry.entry_id}/{rec['id']}")
+    assert photo.status == 200
+    cal = await client.get(f"/api/{DOMAIN}/calibration_image/{entry.entry_id}?rotation=90")
+    assert cal.status == 200
+    assert Image.open(io.BytesIO(await cal.read())).size == (480, 640)
+
+
+async def test_new_meter_id_waits_for_confirmation(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client
+) -> None:
+    entry = await _setup(hass)
+    client = await hass_client()
+    with patch(OCR, AsyncMock(return_value=OcrResult(value=500.0, meter_id="M100", readable=True))):
+        await _upload(client, entry.entry_id, _jpeg())
+    with patch(OCR, AsyncMock(return_value=OcrResult(value=1.5, meter_id="M200", readable=True))):
+        rec = await _upload(client, entry.entry_id, _jpeg())
+    await hass.async_block_till_done()
+
+    assert rec["status"] == "meter_mismatch"
+    assert re.search(r"_M200\.jpg$", rec["path"])
+    assert hass.states.get("sensor.home_gas_reading").state == "500.0"
+    assert hass.states.get("sensor.home_reading_status").state == "meter_mismatch"
+
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id, "record_id": rec["id"], "accept_meter_id": True})
+    msg = await ws.receive_json()
+    assert msg["success"], msg
+    await hass.async_block_till_done()
+
+    assert entry.options[CONF_METER_ID] == "M200"
+    assert hass.states.get("sensor.home_meter_id").state == "M200"
+    assert hass.states.get("sensor.home_gas_reading").state == "1.5"
+    meters = entry.runtime_data.data["meters"]
+    assert [m["meter_id"] for m in meters] == ["M100", "M200"]
+
+    await ws.send_json({"id": 2, "type": f"{DOMAIN}/profiles"})
+    msg = await ws.receive_json()
+    assert msg["result"][0]["meter_id"] == "M200"
+    assert msg["result"][0]["pending"] == []
+
+
+async def test_lower_reading_needs_review_then_correction(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client
+) -> None:
+    entry = await _setup(hass)
+    client = await hass_client()
+    with patch(OCR, AsyncMock(return_value=OcrResult(value=500.0, meter_id="M100", readable=True))):
+        await _upload(client, entry.entry_id, _jpeg())
+    with patch(OCR, AsyncMock(return_value=OcrResult(value=400.0, meter_id="M100", readable=True))):
+        rec = await _upload(client, entry.entry_id, _jpeg())
+    assert rec["status"] == "needs_review"
+
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id, "record_id": rec["id"], "value": "500,25"})
+    msg = await ws.receive_json()
+    assert msg["success"], msg
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.home_gas_reading").state == "500.25"
+
+
+async def test_manual_mode_without_ai(hass: HomeAssistant, media_dir: Path, hass_client) -> None:
+    entry = await _setup(hass, ai=False)
+    client = await hass_client()
+    rec = await _upload(client, entry.entry_id, _jpeg())
+    assert rec["status"] == "awaiting_manual"
+
+    await hass.services.async_call(
+        DOMAIN, "set_reading",
+        {"config_entry_id": entry.entry_id, "reading": "42.1", "record_id": rec["id"]},
+        blocking=True, return_response=True,
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.home_gas_reading").state == "42.1"
+
+
+async def test_inbox_and_process_photo_service(hass: HomeAssistant, media_dir: Path) -> None:
+    entry = await _setup(hass)
+    profile = entry.runtime_data
+    inbox_file = profile.inbox / "phone.jpg"
+    inbox_file.write_bytes(_jpeg())
+    old = dt_util.now().timestamp() - 60
+    os.utime(inbox_file, (old, old))
+    bad = profile.inbox / "broken.jpg"
+    bad.write_bytes(b"not an image")
+    os.utime(bad, (old, old))
+
+    with patch(OCR, AsyncMock(return_value=OcrResult(value=10.0, meter_id="M100", readable=True))):
+        await profile._async_scan_inbox()
+        src = media_dir / "drop.jpg"
+        src.write_bytes(_jpeg())
+        rec = await hass.services.async_call(
+            DOMAIN, "process_photo",
+            {"config_entry_id": entry.entry_id, "file_path": str(src), "delete_source": True},
+            blocking=True, return_response=True,
+        )
+    assert not inbox_file.exists()
+    assert (profile.inbox / "failed" / "broken.jpg").exists()
+    assert rec["status"] == "ok"
+    assert not src.exists()
+    assert [r["source"] for r in profile.records] == ["inbox", "service"]
+
+
+async def test_reminder(hass: HomeAssistant, media_dir: Path) -> None:
+    entry = await _setup(hass)
+    profile = entry.runtime_data
+    now = dt_util.now()
+    assert profile.reminder_due(now)  # no photo yet
+
+    await profile.async_send_reminder()
+    await hass.async_block_till_done()
+    assert not profile.reminder_due(now + timedelta(hours=2))  # repeats daily
+    assert profile.reminder_due(now + timedelta(days=1))
+
+    with patch(OCR, AsyncMock(return_value=OcrResult(value=10.0, meter_id="M100", readable=True))):
+        await profile.async_process_photo(_jpeg(), "test")
+    assert not profile.reminder_due(now + timedelta(days=10))
+    assert profile.reminder_due(now + timedelta(days=31))
+
+
+async def test_calibration_and_options(hass: HomeAssistant, media_dir: Path, hass_ws_client) -> None:
+    entry = await _setup(hass)
+    ws = await hass_ws_client(hass)
+    await ws.send_json({
+        "id": 1, "type": f"{DOMAIN}/save_calibration", "entry_id": entry.entry_id,
+        "calibration": {"rotation": 90, "integer_digits": 5, "decimal_digits": 3,
+                        "regions": {"reading": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.1}}},
+    })
+    msg = await ws.receive_json()
+    assert msg["success"], msg
+    assert entry.runtime_data.calibration["regions"]["reading"]["w"] == 0.5
+
+    ocr = AsyncMock(return_value=OcrResult(value=10.0, meter_id="M100", readable=True))
+    with patch(OCR, ocr):
+        await entry.runtime_data.async_process_photo(_jpeg(), "test")
+    descriptions = [a.description for a in ocr.call_args.args[2]]
+    assert len(descriptions) == 2  # reading crop + full photo (meter id not calibrated)
+    assert ocr.call_args.args[3:5] == (5, 3)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_METER_ID: "m-300", "storage_dir": "/somewhere/else"},
+    )
+    assert result["errors"] == {"storage_dir": "not_in_media_dir"}
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_METER_ID: "m-300", "storage_dir": ""}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.home_meter_id").state == "M300"
+
+
+async def test_attachments_resolve_through_media_source(hass: HomeAssistant, media_dir: Path) -> None:
+    """The ids handed to the AI Task resolve to the real crop files."""
+    from homeassistant.components import media_source
+
+    assert await async_setup_component(hass, "media_source", {})
+    entry = await _setup(hass)
+    seen: list[Path] = []
+
+    async def fake_ocr(hass_, entity_id, attachments, *args):
+        for a in attachments:
+            media = await media_source.async_resolve_media(hass, a.media_content_id, None)
+            assert media.path is not None and media.path.is_file()
+            assert media.mime_type == "image/jpeg"
+            seen.append(media.path)
+        return OcrResult(value=1.0, meter_id="M100", readable=True)
+
+    with patch(OCR, fake_ocr):
+        await entry.runtime_data.async_process_photo(_jpeg(), "test")
+    assert seen and not any(p.exists() for p in seen)
+
+
+def test_structure_converts_for_llm_providers() -> None:
+    """The answer schema converts to JSON schema the way AI providers do it."""
+    import voluptuous as vol
+    from voluptuous_openapi import convert
+
+    from homeassistant.helpers import llm, selector
+
+    schema = vol.Schema({
+        vol.Required("integer_digits", description="d"): selector.TextSelector(),
+        vol.Required("readable"): selector.BooleanSelector(),
+    })
+    out = convert(schema, custom_serializer=llm.selector_serializer)
+    assert out["properties"]["integer_digits"]["type"] == "string"
+    assert out["properties"]["readable"]["type"] == "boolean"
