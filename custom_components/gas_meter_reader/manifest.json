@@ -21,8 +21,7 @@
   "iot_class": "calculated",
   "issue_tracker": "https://github.com/nazariihaidych/ha-gas-meter-reader/issues",
   "requirements": [
-    "numpy>=1.26.0",
-    "Pillow>=10.0.0"
+    "numpy>=1.26.0"
   ],
   "version": "0.2.0"
 }

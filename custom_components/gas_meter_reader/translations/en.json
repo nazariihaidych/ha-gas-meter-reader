@@ -47,7 +47,7 @@
         },
         "data_description": {
           "meter_id": "Change it when the meter is replaced; the old id stays in the history.",
-          "storage_dir": "Must be inside a media folder so the AI Task can see the photos. Photos are kept in <house id>/YYYY/YYYY-MM/YYYY-MM-DD.",
+          "storage_dir": "Must be inside a media folder so the AI Task can see the photos. Photos are kept in a folder per house id, then YYYY/YYYY-MM/YYYY-MM-DD.",
           "auto_switch_meter": "Off: a different id on a photo waits for your confirmation.",
           "max_daily_consumption": "A larger jump between two photos is held for review.",
           "engine": "Built-in reads on this Home Assistant and learns your meter's digits from the readings you confirm; photos never leave it. AI Task sends photos to the AI integration you choose. Manual: you type every reading."
