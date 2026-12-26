@@ -42,6 +42,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_set_meter_id,
         ws_send_reminder,
         ws_learning,
+        ws_level,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -83,6 +84,9 @@ def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnection, 
         vol.Required("calibration"): vol.Schema(
             {
                 vol.Optional("rotation"): vol.In([0, 90, 180, 270]),
+                vol.Optional("tilt"): vol.Any(
+                    None, vol.All(vol.Coerce(float), vol.Range(min=-15, max=15))
+                ),
                 vol.Optional("integer_digits"): vol.Any(None, vol.All(int, vol.Range(min=1, max=12))),
                 vol.Optional("decimal_digits"): vol.All(int, vol.Range(min=0, max=4)),
                 vol.Optional("meter_id_hint"): str,
@@ -248,3 +252,33 @@ async def ws_learning(hass: HomeAssistant, connection: websocket_api.ActiveConne
         _error(connection, msg["id"], err)
         return
     connection.send_result(msg["id"], profile.local.stats())
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/level",
+        vol.Required("entry_id"): str,
+        vol.Optional("record_id"): vol.Any(None, str),
+        vol.Required("rotation"): vol.In([0, 90, 180, 270]),
+        vol.Optional("from_tilt", default=0.0): vol.Any(None, vol.Coerce(float)),
+        vol.Optional("to_tilt"): vol.Any(None, vol.All(vol.Coerce(float), vol.Range(min=-15, max=15))),
+        vol.Optional("regions", default={}): {vol.In(REGIONS): _REGION},
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_level(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Straighten the calibration photo automatically (no to_tilt) or by hand."""
+    try:
+        profile = get_profile(hass, msg["entry_id"])
+        result = await profile.async_level(
+            msg.get("record_id"),
+            msg["rotation"],
+            float(msg.get("from_tilt") or 0.0),
+            msg.get("to_tilt"),
+            msg["regions"],
+        )
+    except HomeAssistantError as err:
+        _error(connection, msg["id"], err)
+        return
+    connection.send_result(msg["id"], result)

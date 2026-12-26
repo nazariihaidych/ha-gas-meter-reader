@@ -98,11 +98,12 @@ class CalibrationImageView(HomeAssistantView):
         record_id = request.query.get("record_id") or None
         try:
             rotation = int(request.query["rotation"]) if "rotation" in request.query else None
+            tilt = float(request.query["tilt"]) if request.query.get("tilt") else None
         except ValueError:
-            return self.json_message("rotation must be a number", HTTPStatus.BAD_REQUEST)
+            return self.json_message("rotation and tilt must be numbers", HTTPStatus.BAD_REQUEST)
         try:
             profile = get_profile(hass, entry_id)
-            data = await profile.async_calibration_image(record_id, rotation)
+            data = await profile.async_calibration_image(record_id, rotation, tilt)
         except HomeAssistantError as err:
             return self.json_message(str(err), HTTPStatus.NOT_FOUND)
         return web.Response(body=data, content_type="image/jpeg", headers={"Cache-Control": "no-store"})

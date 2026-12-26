@@ -529,3 +529,40 @@ async def test_different_model_never_adopts_automatically(
                         "action": "keep_calibration"})
     assert (await ws.receive_json())["success"]
     assert not (await _profile(ws, entry.entry_id, 304))["local"]["recalibrate"]
+
+
+async def test_level_command_straightens_and_moves_boxes(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client
+) -> None:
+    from .meter_images import COUNTER, as_jpeg, meter_photo, region
+
+    entry = await _setup(hass, ai=False)
+    client, ws = await hass_client(), await hass_ws_client(hass)
+    rec = await _upload(client, entry.entry_id, as_jpeg(meter_photo("01234567", angle=5)))
+
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/level", "entry_id": entry.entry_id,
+                        "record_id": rec["id"], "rotation": 0, "from_tilt": 0})
+    msg = await ws.receive_json()
+    assert msg["success"], msg
+    assert msg["result"]["tilt"] == pytest.approx(-5, abs=0.5)
+
+    box = region(COUNTER)
+    await ws.send_json({"id": 2, "type": f"{DOMAIN}/level", "entry_id": entry.entry_id,
+                        "record_id": rec["id"], "rotation": 0, "from_tilt": 0, "to_tilt": 3,
+                        "regions": {"reading": box}})
+    moved = (await ws.receive_json())["result"]
+    assert moved["tilt"] == 3
+    assert moved["regions"]["reading"]["x"] != pytest.approx(box["x"])
+
+    await ws.send_json({"id": 3, "type": f"{DOMAIN}/save_calibration", "entry_id": entry.entry_id,
+                        "record_id": rec["id"],
+                        "calibration": {"tilt": -5, "integer_digits": 5, "decimal_digits": 3,
+                                        "regions": {"reading": box}}})
+    assert (await ws.receive_json())["success"]
+    assert entry.runtime_data.calibration["tilt"] == -5
+    assert entry.runtime_data.local.reference.tilt == -5
+
+    img = await client.get(f"/api/{DOMAIN}/calibration_image/{entry.entry_id}?tilt=-5")
+    assert img.status == 200
+    # Levelled with expand: bigger than the 1200x900 photo.
+    assert Image.open(io.BytesIO(await img.read())).size[0] > 1200

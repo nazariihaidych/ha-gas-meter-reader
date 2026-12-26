@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageOps
 
-from .photo import rotate, valid_region
+from .photo import level, rotate, valid_region
 
 WORK_SIDE = 1600  # longer side of the working image, px
 COARSE = 4  # downscale factor of the first alignment pass
@@ -74,9 +74,9 @@ _DIGITS = "digits.npz"
 # --------------------------------------------------------------------- helpers
 
 
-def to_work(image: Image.Image, rotation: int) -> Image.Image:
-    """Upright, grayscale, longer side WORK_SIDE."""
-    img = rotate(image, rotation).convert("L")
+def to_work(image: Image.Image, rotation: int, tilt: float | None = None) -> Image.Image:
+    """Upright and levelled, grayscale, longer side WORK_SIDE."""
+    img = level(rotate(image, rotation).convert("L"), tilt)
     scale = WORK_SIDE / max(img.size)
     return img.resize(
         (max(1, round(img.width * scale)), max(1, round(img.height * scale))),
@@ -207,6 +207,7 @@ class Reference:
     """Calibration photo data the new photos are aligned to."""
 
     rotation: int
+    tilt: float
     template: np.ndarray  # grayscale area around the counter
     anchor: np.ndarray  # x, y, w, h of template in the reference work image
     reading: np.ndarray  # x, y, w, h
@@ -297,6 +298,7 @@ class LocalReader:
                 has_meter_ref = bool(d["has_meter_ref"])
                 self.reference = Reference(
                     rotation=int(d["rotation"]),
+                    tilt=float(d["tilt"]) if "tilt" in d else 0.0,
                     template=d["template"].astype(np.float32),
                     anchor=d["anchor"],
                     reading=d["reading"],
@@ -320,6 +322,7 @@ class LocalReader:
             np.savez_compressed(
                 f,
                 rotation=np.array(ref.rotation),
+                tilt=np.array(ref.tilt),
                 template=np.clip(ref.template, 0, 255).astype(np.uint8),
                 anchor=ref.anchor,
                 reading=ref.reading,
@@ -369,7 +372,8 @@ class LocalReader:
         if not valid_region(regions.get("reading")):
             raise ValueError("Draw the reading region first")
         rotation = int(calibration.get("rotation", 0))
-        work = np.asarray(to_work(image, rotation), dtype=np.float32)
+        tilt = float(calibration.get("tilt") or 0.0)
+        work = np.asarray(to_work(image, rotation, tilt), dtype=np.float32)
         h, w = work.shape
 
         def px(region: dict[str, float]) -> np.ndarray:
@@ -386,6 +390,7 @@ class LocalReader:
         meter = px(regions["meter_id"]) if valid_region(regions.get("meter_id")) else None
         self.reference = Reference(
             rotation=rotation,
+            tilt=tilt,
             template=_crop(work, tuple(anchor)),
             anchor=anchor,
             reading=reading,
@@ -437,7 +442,7 @@ class LocalReader:
         ref = self.reference
         if ref is None:
             return None
-        work_img = to_work(image, ref.rotation)
+        work_img = to_work(image, ref.rotation, ref.tilt)
         fill = int(np.asarray(work_img).mean())
         tpl = ref.template
         th, tw = tpl.shape

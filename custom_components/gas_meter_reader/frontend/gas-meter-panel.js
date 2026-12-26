@@ -213,6 +213,7 @@ class GasMeterReaderPanel extends HTMLElement {
         record_id: p.last_photo?.id || null,
         calibration: {
           rotation: c.rotation,
+          tilt: c.tilt ?? 0,
           integer_digits: c.integer_digits || null,
           decimal_digits: c.decimal_digits ?? 0,
           meter_id_hint: c.meter_id_hint || "",
@@ -244,11 +245,45 @@ class GasMeterReaderPanel extends HTMLElement {
     }
   }
 
+  // Straighten the calibration photo: automatically (toTilt null) or to a given angle.
+  // Regions already drawn are moved so they stay on the same spot of the meter.
+  async _level(toTilt) {
+    const p = this.profile;
+    const c = this._cal;
+    if (!p?.last_photo || this._leveling) return;
+    this._leveling = true;
+    try {
+      const data = {
+        entry_id: p.entry_id,
+        record_id: p.last_photo.id,
+        rotation: c.rotation,
+        from_tilt: c.tilt ?? 0,
+        regions: c.regions,
+      };
+      if (toTilt !== null) data.to_tilt = toTilt;
+      const r = await this._ws("level", data);
+      c.tilt = r.tilt;
+      c.regions = r.regions;
+      this._calImage = null;
+      if (toTilt === null) this._message = { text: `Straightened by ${r.tilt.toFixed(2)}°.` };
+    } catch (err) {
+      this._message = { error: true, text: err.message || String(err) };
+    } finally {
+      this._leveling = false;
+      this._render();
+    }
+  }
+
   async _loadCalImage() {
     const p = this.profile;
     if (!p?.last_photo) return;
+    if (this._cal.tilt === null || this._cal.tilt === undefined) {
+      // First time: straighten automatically, then load the levelled photo.
+      if (this.isAdmin && !this._leveling) this._level(null);
+      return;
+    }
     const resp = await this._hass.fetchWithAuth(
-      `/api/${DOMAIN}/calibration_image/${p.entry_id}?rotation=${this._cal.rotation}`
+      `/api/${DOMAIN}/calibration_image/${p.entry_id}?rotation=${this._cal.rotation}&tilt=${this._cal.tilt ?? 0}&record_id=${p.last_photo.id}`
     );
     if (!resp.ok) return;
     const url = URL.createObjectURL(await resp.blob());
@@ -536,6 +571,13 @@ class GasMeterReaderPanel extends HTMLElement {
           <span>Rotate:</span>
           ${[0, 90, 180, 270].map((d) => `<button class="${c.rotation === d ? "" : "flat"}" data-act="rotate" data-deg="${d}">${d}°</button>`).join("")}
         </div>
+        <div class="row">
+          <span>Tilt:</span>
+          <input type="range" id="tilt" min="-15" max="15" step="0.25" value="${c.tilt ?? 0}" ${this._leveling ? "disabled" : ""}>
+          <span id="tilt-val" class="mono">${(c.tilt ?? 0).toFixed(2)}°</span>
+          <button class="flat" data-act="auto-tilt" ${busy || this._leveling ? "disabled" : ""}>Straighten automatically</button>
+        </div>
+        <p class="sub">The counter must run level: its drums then fit the boxes. With a reading box drawn, straightening looks only at the counter.</p>
         <div class="canvas-wrap"><canvas></canvas></div>
         <div class="row">
           <label>Whole-number digits <input id="intdig" type="number" min="1" max="12" value="${c.integer_digits ?? ""}" placeholder="any"></label>
@@ -600,6 +642,11 @@ class GasMeterReaderPanel extends HTMLElement {
       const v = root.querySelector(id)?.value;
       return v === "" || v === undefined ? null : parseInt(v, 10);
     };
+    const tilt = root.querySelector("#tilt");
+    tilt?.addEventListener("input", () => {
+      root.querySelector("#tilt-val").textContent = `${parseFloat(tilt.value).toFixed(2)}°`;
+    });
+    tilt?.addEventListener("change", () => this._level(parseFloat(tilt.value)));
     root.querySelector("#intdig")?.addEventListener("change", () => (this._cal.integer_digits = num("#intdig")));
     root.querySelector("#decdig")?.addEventListener("change", () => (this._cal.decimal_digits = num("#decdig") ?? 0));
     root.querySelector("#hint")?.addEventListener("change", (ev) => (this._cal.meter_id_hint = ev.target.value));
@@ -653,8 +700,11 @@ class GasMeterReaderPanel extends HTMLElement {
           case "rotate":
             this._cal.rotation = parseInt(btn.dataset.deg, 10);
             this._cal.regions = { reading: null, meter_id: null };
+            this._cal.tilt = null; // straightened again for the new orientation
             this._calImage = null;
             return this._render();
+          case "auto-tilt":
+            return this._level(null);
           case "clear-region":
             this._cal.regions = { ...this._cal.regions, [btn.dataset.region]: null };
             return this._render();
@@ -718,6 +768,8 @@ const STYLE = `
   .card.warn { border-left:4px solid var(--warning-color, #ffa000); }
   .check { display:flex; align-items:center; gap:6px; }
   .check input { display:inline; margin:0; }
+  .mono { font-variant-numeric:tabular-nums; min-width:60px; }
+  input[type=range] { flex:1; min-width:140px; max-width:320px; padding:0; }
   .radio { display:flex; align-items:center; gap:6px; padding:6px 10px; border-radius:8px; border:2px solid var(--c); }
   .canvas-wrap { width:100%; overflow:auto; margin:8px 0; }
   canvas { max-width:100%; touch-action:none; cursor:crosshair; border-radius:8px; display:block; }

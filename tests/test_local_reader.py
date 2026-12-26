@@ -130,3 +130,42 @@ def test_typo_in_confirmed_value_is_not_learned(tmp_path: Path) -> None:
     before = sum(reader.model.counts().values())
     assert reader.learn(meter_photo("01234567", dx=-6), 9999.999, 5, 3) == 0
     assert sum(reader.model.counts().values()) == before
+
+
+def test_reads_with_levelled_reference(tmp_path: Path) -> None:
+    """Calibration photo tilted 6°: straightened, then tilted shots still read."""
+    from custom_components.gas_meter_reader import photo as ph
+
+    ref_photo = meter_photo("01234567", angle=6)
+    tilt = ph.estimate_tilt(ref_photo)
+    # Regions as drawn on the straightened photo.
+    cal = {**CAL, "tilt": tilt, "regions": {
+        k: _levelled_region(v, ref_photo, tilt)
+        for k, v in CAL["regions"].items()
+    }}
+    reader = LocalReader(tmp_path)
+    reader.set_reference(ref_photo, cal, "SN48217735")
+    reader.learn(ref_photo, 1234.567, 5, 3)
+    reader.learn(meter_photo("89012345", angle=5, dx=10), 89012.345, 5, 3)
+    res = reader.read(meter_photo("56789012", angle=8, dx=-20), 5, 3, "SN48217735")
+    assert res.raw == "56789012", res
+    assert res.confident, res.errors
+
+
+def _levelled_region(region: dict, photo, tilt: float) -> dict:
+    """Where a base-canvas region lands once the photo (canvas rotated by -tilt) is levelled.
+
+    meter_photo rotates the canvas about its centre without growing it; levelling
+    rotates it back with expand=True, which only adds a border around it.
+    """
+    from custom_components.gas_meter_reader import photo as ph
+
+    w, h = photo.size
+    lw, lh = ph.level(photo, tilt).size
+    ox, oy = (lw - w) / 2, (lh - h) / 2
+    return {
+        "x": (region["x"] * w + ox) / lw,
+        "y": (region["y"] * h + oy) / lh,
+        "w": region["w"] * w / lw,
+        "h": region["h"] * h / lh,
+    }

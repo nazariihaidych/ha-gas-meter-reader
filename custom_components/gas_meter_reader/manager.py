@@ -448,7 +448,7 @@ class GasMeterProfile:
     def _prepare_attachments(self, image: Any) -> list[tuple[Path, str]]:
         """Write the images for the model; returns (path, description) pairs."""
         cal = self.calibration
-        upright = ph.rotate(image, cal.get("rotation", 0))
+        upright = ph.upright(image, cal)
         token = uuid.uuid4().hex[:8]
         out: list[tuple[Path, str]] = []
         regions = cal.get("regions") or {}
@@ -782,7 +782,7 @@ class GasMeterProfile:
         becomes the local reader's reference for aligning new photos.
         """
         merged = copy.deepcopy(self.calibration)
-        for key in ("rotation", "integer_digits", "decimal_digits", "meter_id_hint"):
+        for key in ("rotation", "tilt", "integer_digits", "decimal_digits", "meter_id_hint"):
             if key in calibration:
                 merged[key] = calibration[key]
         for region in REGIONS:
@@ -834,20 +834,56 @@ class GasMeterProfile:
         return count
 
     async def async_calibration_image(
-        self, record_id: str | None, rotation: int | None
+        self, record_id: str | None, rotation: int | None, tilt: float | None = None
     ) -> bytes:
-        """Photo used to draw regions, rotated as the calibration says."""
+        """Photo used to draw regions, rotated and levelled as the calibration says."""
         rec = self.record(record_id) if record_id else self.last_photo
         path = self.abs_path(rec) if rec else None
         if path is None:
             raise HomeAssistantError("Upload a photo first")
         rot = self.calibration.get("rotation", 0) if rotation is None else rotation
+        lvl = self.calibration.get("tilt") if tilt is None else tilt
 
         def _render() -> bytes:
             loaded = ph.load_photo(path.read_bytes())
-            return ph.encode_jpeg(ph.rotate(loaded.image, rot), _FULL_PHOTO_MAX_SIDE)
+            img = ph.upright(loaded.image, {"rotation": rot, "tilt": lvl})
+            return ph.encode_jpeg(img, _FULL_PHOTO_MAX_SIDE)
 
         return await self.hass.async_add_executor_job(_render)
+
+    async def async_level(
+        self,
+        record_id: str | None,
+        rotation: int,
+        from_tilt: float,
+        to_tilt: float | None,
+        regions: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Change the tilt of the calibration photo, or find it (to_tilt None).
+
+        Returns the new tilt and the regions moved so they stay on the same
+        spot of the meter. Nothing is saved: the page saves the calibration.
+        """
+        rec = self.record(record_id) if record_id else self.last_photo
+        path = self.abs_path(rec) if rec else None
+        if path is None:
+            raise HomeAssistantError("Upload a photo first")
+
+        def _work() -> dict[str, Any]:
+            image = ph.rotate(ph.load_photo(path.read_bytes()).image, rotation)
+            target = to_tilt
+            if target is None:
+                target = ph.estimate_tilt(
+                    image, 0, from_tilt, regions.get(REGION_READING)
+                )
+            target = max(-15.0, min(15.0, float(target)))
+            moved = {
+                key: ph.map_region(regions.get(key), image.size, from_tilt, target)
+                for key in REGIONS
+            }
+            return {"tilt": target, "regions": moved}
+
+        return await self.hass.async_add_executor_job(_work)
 
     # ------------------------------------------------------------ notifications
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import io
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -160,3 +161,125 @@ __all__ = [
     "valid_region",
     "write_bytes",
 ]
+
+
+# ------------------------------------------------------------------ levelling
+# "tilt" is a small extra rotation, in degrees counter-clockwise, applied after
+# the 90° rotation so that the counter runs level. Regions are fractions of the
+# levelled image, so every reader and the calibration page must use level().
+
+
+def _fill(img: Image.Image) -> Any:
+    return img.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))
+
+
+def level(img: Image.Image, tilt: float | None) -> Image.Image:
+    """Rotate by tilt degrees (counter-clockwise), keeping the whole photo."""
+    if not tilt:
+        return img
+    return img.rotate(
+        float(tilt), resample=Image.Resampling.BICUBIC, expand=True, fillcolor=_fill(img)
+    )
+
+
+def upright(img: Image.Image, calibration: dict[str, Any]) -> Image.Image:
+    """The photo as calibration regions refer to it: 90° rotation, then tilt."""
+    return level(rotate(img, int(calibration.get("rotation") or 0)), calibration.get("tilt"))
+
+
+def _levelled_size(size: tuple[int, int], tilt: float) -> tuple[float, float]:
+    w, h = size
+    a = math.radians(tilt)
+    c, s = abs(math.cos(a)), abs(math.sin(a))
+    return w * c + h * s, w * s + h * c
+
+
+def _to_levelled(x: float, y: float, size: tuple[int, int], tilt: float) -> tuple[float, float]:
+    """A point of the unlevelled photo -> the photo levelled by tilt."""
+    w, h = size
+    lw, lh = _levelled_size(size, tilt)
+    a = math.radians(tilt)
+    dx, dy = x - w / 2, y - h / 2
+    # Counter-clockwise on screen, with y pointing down.
+    return lw / 2 + dx * math.cos(a) + dy * math.sin(a), lh / 2 - dx * math.sin(a) + dy * math.cos(a)
+
+
+def _from_levelled(x: float, y: float, size: tuple[int, int], tilt: float) -> tuple[float, float]:
+    lw, lh = _levelled_size(size, tilt)
+    w, h = size
+    a = math.radians(tilt)
+    dx, dy = x - lw / 2, y - lh / 2
+    return w / 2 + dx * math.cos(a) - dy * math.sin(a), h / 2 + dx * math.sin(a) + dy * math.cos(a)
+
+
+def map_region(
+    region: dict[str, float] | None, size: tuple[int, int], from_tilt: float, to_tilt: float
+) -> dict[str, float] | None:
+    """Move a region drawn at one tilt to the same spot of the meter at another tilt.
+
+    size is the photo after the 90° rotation, before any tilt. The region keeps
+    its width and height; only its centre moves.
+    """
+    if not valid_region(region):
+        return None
+    assert region is not None
+    fw, fh = _levelled_size(size, from_tilt)
+    tw, th = _levelled_size(size, to_tilt)
+    cx = (region["x"] + region["w"] / 2) * fw
+    cy = (region["y"] + region["h"] / 2) * fh
+    ox, oy = _from_levelled(cx, cy, size, from_tilt)
+    nx, ny = _to_levelled(ox, oy, size, to_tilt)
+    w, h = region["w"] * fw, region["h"] * fh
+    x = min(max(nx - w / 2, 0.0), tw - w)
+    y = min(max(ny - h / 2, 0.0), th - h)
+    return {"x": x / tw, "y": y / th, "w": min(w / tw, 1.0), "h": min(h / th, 1.0)}
+
+
+def estimate_tilt(
+    img: Image.Image,
+    rotation: int = 0,
+    tilt: float = 0.0,
+    around: dict[str, float] | None = None,
+    max_angle: float = 15.0,
+) -> float:
+    """Tilt that makes the strongest horizontal edges level.
+
+    The counter window has long horizontal top and bottom edges. With a region
+    (drawn at the current tilt) only the area around it is used, so pipes or
+    the meter body do not decide the angle.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    base = level(rotate(img, rotation), tilt).convert("L")
+    if valid_region(around):
+        assert around is not None
+        bw, bh = base.size
+        x, y, w, h = around["x"] * bw, around["y"] * bh, around["w"] * bw, around["h"] * bh
+        base = base.crop(
+            (
+                max(0, int(x - w * 0.15)),
+                max(0, int(y - h * 1.5)),
+                min(bw, int(x + w * 1.15)),
+                min(bh, int(y + h * 2.5)),
+            )
+        )
+    scale = 800 / max(base.size)
+    if scale < 1:
+        base = base.resize((max(8, round(base.width * scale)), max(8, round(base.height * scale))))
+    fill = int(np.asarray(base).mean())
+    best, best_score = 0.0, -1.0
+    for step, span in ((1.0, max_angle), (0.25, 1.0)):
+        centre = best
+        for angle in np.arange(centre - span, centre + span + 1e-6, step):
+            rotated = np.asarray(
+                base.rotate(float(angle), resample=Image.Resampling.BILINEAR, fillcolor=fill),
+                dtype=np.float32,
+            )
+            h, w = rotated.shape
+            inner = rotated[int(h * 0.1) : int(h * 0.9), int(w * 0.1) : int(w * 0.9)]
+            edges = np.abs(np.diff(inner, axis=0))
+            profile = edges.sum(axis=1)
+            score = float((profile**2).sum() / max(1.0, float(profile.sum())) ** 2)
+            if score > best_score:
+                best, best_score = float(angle), score
+    return round(tilt + best, 2)

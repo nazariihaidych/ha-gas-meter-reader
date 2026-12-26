@@ -85,6 +85,7 @@ REGIONS: Final = (REGION_READING, REGION_METER_ID)
 
 DEFAULT_CALIBRATION: Final = {
     "rotation": 0,
+    "tilt": None,  # degrees; None until straightened (automatically or by hand)
     "regions": {REGION_READING: None, REGION_METER_ID: None},
     "integer_digits": None,
     "decimal_digits": 3,

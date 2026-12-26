@@ -7,6 +7,7 @@ import io
 from pathlib import Path
 
 from PIL import Image
+import pytest
 
 from custom_components.gas_meter_reader import photo as ph
 
@@ -77,3 +78,39 @@ def test_valid_region() -> None:
 def test_encode_jpeg_downscales() -> None:
     data = ph.encode_jpeg(Image.new("RGB", (4000, 3000)), max_side=1000)
     assert Image.open(io.BytesIO(data)).size == (1000, 750)
+
+
+def test_level_and_map_region_follow_pil() -> None:
+    """A region moved to another tilt stays on the same spot of the photo."""
+    import numpy as np
+    from PIL import ImageDraw
+
+    img = Image.new("L", (800, 500), 0)
+    ImageDraw.Draw(img).rectangle((560, 80, 640, 130), fill=255)
+    region = {"x": 560 / 800, "y": 80 / 500, "w": 80 / 800, "h": 50 / 500}
+    for tilt in (6.0, -9.5):
+        moved = ph.map_region(region, img.size, 0.0, tilt)
+        lv = np.asarray(ph.level(img, tilt))
+        ys, xs = np.nonzero(lv > 128)
+        h, w = lv.shape
+        assert (moved["x"] + moved["w"] / 2) * w == pytest.approx(xs.mean(), abs=3)
+        assert (moved["y"] + moved["h"] / 2) * h == pytest.approx(ys.mean(), abs=3)
+        back = ph.map_region(moved, img.size, tilt, 0.0)
+        assert back["x"] == pytest.approx(region["x"], abs=0.005)
+        assert back["y"] == pytest.approx(region["y"], abs=0.005)
+
+
+@pytest.mark.parametrize("angle", [4, -7, 11])
+def test_estimate_tilt_levels_a_tilted_meter(angle: float) -> None:
+    from .meter_images import COUNTER, meter_photo, region
+
+    photo = meter_photo("01234567", angle=angle)
+    assert ph.estimate_tilt(photo) == pytest.approx(-angle, abs=0.5)
+    # Refining around a rough box drawn on the photo levelled at 0 works too.
+    assert ph.estimate_tilt(photo, around=region(COUNTER, pad=20)) == pytest.approx(-angle, abs=0.5)
+
+
+def test_upright_applies_rotation_then_tilt() -> None:
+    img = Image.new("RGB", (400, 200))
+    assert ph.upright(img, {"rotation": 90, "tilt": None}).size == (200, 400)
+    assert ph.upright(img, {"rotation": 0, "tilt": 10}).size[0] > 400
