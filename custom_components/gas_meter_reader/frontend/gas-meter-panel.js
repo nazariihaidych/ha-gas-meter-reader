@@ -455,6 +455,7 @@ class GasMeterReaderPanel extends HTMLElement {
       .join("");
 
     return `
+      ${this._fitBanner(p, busy)}
       ${this._recalibrateBanner(p, busy)}
       <div class="card stats">
         <div><div class="sub">Reading</div><div class="big">${fmtValue(last?.value)} <small>m³</small></div><div class="sub">${esc(fmtTime(last?.taken_at))}</div></div>
@@ -498,6 +499,17 @@ class GasMeterReaderPanel extends HTMLElement {
         </div>
         <p class="sub">Photos are saved in ${esc(p.storage_dir)}/YYYY/YYYY-MM/YYYY-MM-DD. Photos dropped in ${esc(p.inbox)} are read automatically.</p>
       </div>` : ""}`;
+  }
+
+  _fitBanner(p, busy) {
+    if (!p.local?.fit_warning) return "";
+    return `
+      <div class="card warn">
+        <h2>Check the calibration</h2>
+        <p class="sub">The built-in reader can't learn from your confirmed readings: the photos line up, but each time the digits it learned don't match what you confirmed. Usually the reading box doesn't fit the drums (a divider cuts through a digit), or the number of whole or red digits is wrong.</p>
+        <p class="sub">Open Calibrate, make every yellow divider fall in the gap between two drums, check the digit counts and save. It then learns again from your confirmed photos.</p>
+        ${this._tab !== "calibrate" ? `<div class="row"><button data-act="go-calibrate" ${busy}>Open Calibrate</button></div>` : ""}
+      </div>`;
   }
 
   _recalibrateBanner(p, busy) {
@@ -560,6 +572,7 @@ class GasMeterReaderPanel extends HTMLElement {
       )
       .join("");
     return `
+      ${this._fitBanner(p, busy)}
       ${p.local?.recalibrate && p.last_photo?.meter_id !== p.meter_id
         ? `<div class="card warn">The latest photo is of the old meter ${esc(p.last_photo?.meter_id)}. Upload a photo of the new meter ${esc(p.meter_id)} first, then calibrate on it.</div>`
         : ""}
@@ -578,6 +591,11 @@ class GasMeterReaderPanel extends HTMLElement {
           <button class="flat" data-act="auto-tilt" ${busy || this._leveling ? "disabled" : ""}>Straighten automatically</button>
         </div>
         <p class="sub">The counter must run level: its drums then fit the boxes. With a reading box drawn, straightening looks only at the counter.</p>
+        ${p.local && !p.local.box_fit_ok ? `
+        <div class="card warn inner">
+          <b>The digits look off-centre in their cells</b> (${Math.round((p.local.box_fit ?? 0) * 100)}% of the strokes are in the middle; boxes that fit give over 80%).
+          A divider probably cuts through a digit, or the number of whole or red digits is wrong. Adjust the reading box so each yellow divider falls in the gap between two drums, check the digit counts, and save again.
+        </div>` : ""}
         <div class="canvas-wrap"><canvas></canvas></div>
         <div class="row">
           <label>Whole-number digits <input id="intdig" type="number" min="1" max="12" value="${c.integer_digits ?? ""}" placeholder="any"></label>
@@ -766,6 +784,7 @@ const STYLE = `
   .digits span b { font-size:18px; }
   .digits span.missing { background:#ffa00033; }
   .card.warn { border-left:4px solid var(--warning-color, #ffa000); }
+  .card.inner { box-shadow:none; background:var(--secondary-background-color); margin:8px 0; }
   .check { display:flex; align-items:center; gap:6px; }
   .check input { display:inline; margin:0; }
   .mono { font-variant-numeric:tabular-nums; min-width:60px; }

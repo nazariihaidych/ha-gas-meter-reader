@@ -41,6 +41,10 @@ ANCHOR_MARGIN_Y = 0.5
 # The photo is padded by this part of the template, so a counter near the edge
 # (or its margin just outside the photo) can still be matched.
 EDGE_PAD = 0.4
+# Share of digit strokes in the middle 60% of each cell (median over cells). On
+# real photos fitting boxes gave 0.84-1.0; boxes a third of a drum off, or the
+# wrong digit count, gave 0.15-0.69.
+FIT_MIN_CENTRED = 0.72
 LEARN_AGREE_SCORE = 0.6  # a known digit on a confirmed photo must match at least this
 # A cell that matches another known digit this well is that digit: the typed value
 # has a typo there, so the cell is not learned under the typed label.
@@ -155,6 +159,26 @@ def _unit(vectors: np.ndarray) -> np.ndarray:
     return v / np.maximum(norm, 1e-6)
 
 
+def cell_centring(cell: np.ndarray) -> float:
+    """Share of the digit's strokes in the middle 60% of a drum cell.
+
+    Digits are the brightest 20% of the cell (or darkest, on light drums).
+    A divider cutting through a digit pushes strokes to the cell's edges.
+    """
+    a = _contrast(cell) / 255.0
+    h, w = a.shape
+    band = a[int(h * 0.15) : max(int(h * 0.15) + 1, int(h * 0.85))]
+    if float(np.median(band)) > 0.5:
+        band = 1.0 - band
+    ink = band >= np.quantile(band, 0.8)
+    cols = ink.sum(axis=0).astype(np.float64)
+    if cols.sum() == 0:
+        return 0.0
+    x = np.arange(w)
+    inner = (x >= w * 0.2) & (x < w * 0.8)
+    return float(cols[inner].sum() / cols.sum())
+
+
 def digit_labels(value: float, integer_digits: int, decimal_digits: int) -> list[int]:
     """Drum digits of a reading, left to right, e.g. 1234.567 -> 0,1,2,3,4,5,6,7."""
     text = f"{Decimal(str(value)):.{decimal_digits}f}"
@@ -215,6 +239,7 @@ class Reference:
     meter_ref: np.ndarray | None  # grayscale meter id area of the current meter
     meter_ref_id: str
     meter_id: str = ""  # meter the calibration was made for
+    fit: float | None = None  # cell_centring median on the calibration photo
 
 
 class DigitModel:
@@ -286,6 +311,10 @@ class LocalReader:
         self.folder = folder
         self.reference: Reference | None = None
         self.model = DigitModel()
+        # Outcome of the last learn(): learned, nothing_new, no_reference,
+        # weak_alignment, cut_off or conflict (the photo lines up well, but the
+        # digits learned before do not match its confirmed value).
+        self.last_learn = ""
 
     # ------------------------------------------------------------ persistence
 
@@ -306,6 +335,7 @@ class LocalReader:
                     meter_ref=d["meter_ref"].astype(np.float32) if has_meter_ref else None,
                     meter_ref_id=str(d["meter_ref_id"]),
                     meter_id=str(d["meter_id"]) if "meter_id" in d else "",
+                    fit=float(d["fit"]) if "fit" in d and float(d["fit"]) >= 0 else None,
                 )
         digits = self.folder / _DIGITS
         if digits.is_file():
@@ -336,6 +366,7 @@ class LocalReader:
                 ),
                 meter_ref_id=np.array(ref.meter_ref_id),
                 meter_id=np.array(ref.meter_id),
+                fit=np.array(-1.0 if ref.fit is None else ref.fit),
             )
 
     def _save_digits(self) -> None:
@@ -350,6 +381,11 @@ class LocalReader:
             "digits_learned": self.model.counts(),
             "meter_reference": self.reference.meter_ref_id if self.reference else None,
             "calibrated_for": self.reference.meter_id if self.reference else None,
+            "box_fit": None if self.reference is None or self.reference.fit is None
+            else round(self.reference.fit, 2),
+            "box_fit_ok": self.reference is None
+            or self.reference.fit is None
+            or self.reference.fit >= FIT_MIN_CENTRED,
         }
 
     def calibrated_for(self, meter_id: str) -> bool:
@@ -399,6 +435,13 @@ class LocalReader:
             meter_ref_id=meter_id if meter is not None else "",
             meter_id=meter_id,
         )
+        n = int(calibration.get("integer_digits") or 0) + int(calibration.get("decimal_digits") or 0)
+        if n:
+            align = Alignment(work, 0.0, 1.0, float(anchor[0]), float(anchor[1]), 1.0)
+            try:
+                self.reference.fit = float(np.median([cell_centring(c) for c in self._cells(align, n)]))
+            except ValueError:
+                self.reference.fit = 0.0
         self._save_reference()
 
     def set_meter_reference(
@@ -611,18 +654,28 @@ class LocalReader:
     def learn(
         self, image: Image.Image, value: float, integer_digits: int, decimal_digits: int
     ) -> int:
-        """Learn the drum digits of a confirmed reading; returns samples added."""
+        """Learn the drum digits of a confirmed reading; returns samples added.
+
+        Sets last_learn. A "conflict" on photos that line up well, again and
+        again, means the boxes do not fit the drums (or the digit count is
+        wrong): each cell then holds parts of two drums, which the digits
+        learned from one photo never match on the next.
+        """
         if self.reference is None:
+            self.last_learn = "no_reference"
             return 0
         labels = digit_labels(value, integer_digits, decimal_digits)
         align = self.align(image)
         if align is None or align.score < SURE_ALIGN_SCORE:
+            self.last_learn = "weak_alignment"
             return 0
         try:
             cells = self._cells(align, len(labels))
         except ValueError:
+            self.last_learn = "cut_off"
             return 0
         if not self._agrees(align, labels, cells):
+            self.last_learn = "conflict"
             return 0
         added = 0
         for cell, label in zip(cells, labels, strict=True):
@@ -637,6 +690,7 @@ class LocalReader:
             added += self.model.add(cell, label)
         if added:
             self._save_digits()
+        self.last_learn = "learned" if added else "nothing_new"
         return added
 
     def _agrees(

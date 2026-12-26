@@ -47,6 +47,9 @@ MODEL_DIR: Final = "gas_meter_reader"  # under <config>/.storage, never in media
 INBOX_SCAN_INTERVAL_SECONDS: Final = 60
 
 STORE_VERSION: Final = 1
+# Confirmed photos in a row the built-in reader could not learn from before it
+# warns that the calibration boxes probably do not fit the drums.
+FIT_CONFLICTS_TO_WARN: Final = 2
 MAX_RECORDS: Final = 2000
 
 PANEL_URL: Final = "gas-meter-reader"

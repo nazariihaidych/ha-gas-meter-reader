@@ -54,6 +54,7 @@ from .const import (
     DEFAULT_USE_EXIF_TIME,
     DOMAIN,
     ENGINE_AI_TASK,
+    FIT_CONFLICTS_TO_WARN,
     ENGINE_LOCAL,
     ENGINE_MANUAL,
     INBOX_DIR,
@@ -203,6 +204,8 @@ class GasMeterProfile:
             "meters": stored.get("meters") or [],
             "last_reminder": stored.get("last_reminder"),
             "recalibrate_required": bool(stored.get("recalibrate_required")),
+            "learn_conflicts": int(stored.get("learn_conflicts") or 0),
+            "fit_warning": bool(stored.get("fit_warning")),
         }
         if not self.data["meters"] and self.meter_id:
             self.data["meters"].append(
@@ -330,6 +333,9 @@ class GasMeterProfile:
             "engine": self.engine,
             "local": {
                 **self.local.stats(),
+                # Confirmed photos keep contradicting the learned digits.
+                "fit_warning": self.engine == ENGINE_LOCAL
+                and bool(self.data.get("fit_warning")),
                 # The meter was replaced and the calibration is still the old meter's.
                 "recalibrate": self.engine == ENGINE_LOCAL
                 and self.local.reference is not None
@@ -581,6 +587,36 @@ class GasMeterProfile:
             _LOGGER.warning("Could not learn from reading %s: %s", rec["id"], err)
             return
         _LOGGER.debug("Learned %s digit samples from %s", added, rec["id"])
+        await self._async_track_fit(self.local.last_learn)
+
+    async def _async_track_fit(self, outcome: str) -> None:
+        """Warn when confirmed photos keep contradicting what was learned.
+
+        Two conflicts in a row, on photos that line up well, almost always mean
+        the reading box does not fit the drums or the digit count is wrong.
+        """
+        if outcome == "conflict":
+            self.data["learn_conflicts"] = int(self.data.get("learn_conflicts") or 0) + 1
+        elif outcome in ("learned", "nothing_new"):
+            self.data["learn_conflicts"] = 0
+        else:
+            return
+        warn = self.data["learn_conflicts"] >= FIT_CONFLICTS_TO_WARN
+        if warn and not self.data.get("fit_warning"):
+            self.data["fit_warning"] = True
+            await self._async_save()
+            await self.async_notify(
+                "fit",
+                "Gas meter: check the calibration",
+                f"{self.name}: the built-in reader cannot learn from your confirmed readings."
+                " The reading box probably does not fit the drums, or the number of digits"
+                " is wrong. Open Calibrate, make the dividers fall between the drums and"
+                " save: it then learns again from your confirmed photos.",
+            )
+        elif not warn and self.data.get("fit_warning") and outcome == "learned":
+            self.data["fit_warning"] = False
+            persistent_notification.async_dismiss(self.hass, self._notification_id("fit"))
+        await self._async_save()
 
     async def _async_load_image(self, rec: dict[str, Any]) -> Any:
         path = self.abs_path(rec)
@@ -808,6 +844,11 @@ class GasMeterProfile:
                 except ValueError as err:
                     raise HomeAssistantError(str(err)) from err
         self.data["calibration"] = merged
+        if self.data.get("fit_warning"):
+            # Digits learned through badly fitting boxes are junk: start again;
+            # the re-learning below teaches it from the confirmed photos.
+            await self.hass.async_add_executor_job(self.local.forget_digits)
+        self._clear_fit_warning()
         if self.local.calibrated_for(self.meter_id):
             self.data["recalibrate_required"] = False
         await self._async_save()
@@ -821,7 +862,14 @@ class GasMeterProfile:
     async def async_forget_digits(self) -> None:
         """Drop everything the local reader learned."""
         await self.hass.async_add_executor_job(self.local.forget_digits)
+        self._clear_fit_warning()
+        await self._async_save()
         self._async_updated()
+
+    def _clear_fit_warning(self) -> None:
+        self.data["learn_conflicts"] = 0
+        self.data["fit_warning"] = False
+        persistent_notification.async_dismiss(self.hass, self._notification_id("fit"))
 
     async def async_relearn(self) -> int:
         """Learn again from the current meter's accepted photos (after a new calibration)."""

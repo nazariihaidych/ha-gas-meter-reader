@@ -566,3 +566,39 @@ async def test_level_command_straightens_and_moves_boxes(
     assert img.status == 200
     # Levelled with expand: bigger than the 1200x900 photo.
     assert Image.open(io.BytesIO(await img.read())).size[0] > 1200
+
+
+async def test_fit_warning_after_repeated_conflicts(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client
+) -> None:
+    """Two confirmed photos the reader cannot learn from raise a calibration warning."""
+    from homeassistant.components import persistent_notification as pn
+
+    from .meter_images import COUNTER, as_jpeg, meter_photo, region
+
+    entry = await _setup(hass, ai=False)
+    profile = entry.runtime_data
+    client, ws = await hass_client(), await hass_ws_client(hass)
+    rec = await _upload(client, entry.entry_id, as_jpeg(meter_photo("01234567")))
+    cal = {"integer_digits": 5, "decimal_digits": 3, "regions": {"reading": region(COUNTER)}}
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/save_calibration", "entry_id": entry.entry_id,
+                        "record_id": rec["id"], "calibration": cal})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert profile.summary()["local"]["box_fit_ok"]
+
+    await profile._async_track_fit("conflict")
+    assert not profile.summary()["local"]["fit_warning"]
+    await profile._async_track_fit("weak_alignment")  # does not count either way
+    await profile._async_track_fit("conflict")
+    assert profile.summary()["local"]["fit_warning"]
+    notes = pn._async_get_or_create_notifications(hass)
+    assert f"{DOMAIN}_{entry.entry_id}_fit" in notes
+
+    # Saving the calibration again clears it (and starts learning afresh).
+    await ws.send_json({"id": 2, "type": f"{DOMAIN}/save_calibration", "entry_id": entry.entry_id,
+                        "record_id": rec["id"], "calibration": cal})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert not profile.summary()["local"]["fit_warning"]
+    assert f"{DOMAIN}_{entry.entry_id}_fit" not in pn._async_get_or_create_notifications(hass)

@@ -169,3 +169,30 @@ def _levelled_region(region: dict, photo, tilt: float) -> dict:
         "w": region["w"] * w / lw,
         "h": region["h"] * h / lh,
     }
+
+
+def test_box_fit_flags_boxes_off_the_drums(tmp_path: Path) -> None:
+    photo = meter_photo("01234567")
+    good = LocalReader(tmp_path / "good")
+    good.set_reference(photo, CAL, "SN48217735")
+    assert good.stats()["box_fit_ok"], good.stats()
+
+    reading = dict(CAL["regions"]["reading"])
+    reading["x"] += 0.33 * reading["w"] / 8  # a third of a drum to the right
+    bad = LocalReader(tmp_path / "bad")
+    bad.set_reference(photo, {**CAL, "regions": {**CAL["regions"], "reading": reading}}, "SN48217735")
+    assert not bad.stats()["box_fit_ok"], bad.stats()
+
+    wrong_count = LocalReader(tmp_path / "count")
+    wrong_count.set_reference(photo, {**CAL, "integer_digits": 6}, "SN48217735")
+    assert not wrong_count.stats()["box_fit_ok"], wrong_count.stats()
+
+
+def test_learn_reports_conflict(tmp_path: Path) -> None:
+    reader = LocalReader(tmp_path)
+    reader.set_reference(meter_photo("01234567"), CAL, "SN48217735")
+    reader.learn(meter_photo("01234567"), 1234.567, 5, 3)
+    assert reader.last_learn == "learned"
+    # Confirmed value contradicts what is clearly on the photo.
+    assert reader.learn(meter_photo("01234567", dx=5), 9876.543, 5, 3) == 0
+    assert reader.last_learn == "conflict"
