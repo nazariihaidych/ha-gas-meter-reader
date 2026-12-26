@@ -30,6 +30,7 @@ from .const import (
     ALLOWED_EXTENSIONS,
     CONF_AI_TASK_ENTITY,
     CONF_AUTO_SWITCH_METER,
+    CONF_ENGINE,
     CONF_HOUSE_ID,
     CONF_MAX_DAILY_CONSUMPTION,
     CONF_METER_ID,
@@ -52,9 +53,13 @@ from .const import (
     DEFAULT_REMINDER_TIME,
     DEFAULT_USE_EXIF_TIME,
     DOMAIN,
+    ENGINE_AI_TASK,
+    ENGINE_LOCAL,
+    ENGINE_MANUAL,
     INBOX_DIR,
     INBOX_SCAN_INTERVAL_SECONDS,
     MAX_RECORDS,
+    MODEL_DIR,
     PANEL_URL,
     PENDING_STATUSES,
     REGION_METER_ID,
@@ -70,6 +75,7 @@ from .const import (
     STORE_VERSION,
     WORK_DIR,
 )
+from .local_reader import LocalReader
 from .ocr import Attachment, OcrResult, async_read_with_ai_task, judge_reading
 
 _LOGGER = logging.getLogger(__name__)
@@ -113,6 +119,7 @@ class GasMeterProfile:
         self._lock = asyncio.Lock()
         self._unsubs: list[Callable[[], None]] = []
         self._inbox_busy = False
+        self.local = LocalReader(Path(hass.config.path(".storage", MODEL_DIR, entry.entry_id)))
 
     # ----------------------------------------------------------------- settings
 
@@ -141,6 +148,12 @@ class GasMeterProfile:
     def meter_id(self) -> str:
         """Id of the meter currently installed."""
         return ph.normalize_meter_id(self.option(CONF_METER_ID, ""))
+
+    @property
+    def engine(self) -> str:
+        """How photos are read: local, ai_task or manual."""
+        default = ENGINE_AI_TASK if self.option(CONF_AI_TASK_ENTITY, None) else ENGINE_LOCAL
+        return str(self.option(CONF_ENGINE, default) or default)
 
     @property
     def storage_root(self) -> Path:
@@ -177,6 +190,7 @@ class GasMeterProfile:
     async def async_load(self) -> None:
         """Load stored state and start timers."""
         stored = await self._store.async_load() or {}
+        await self.hass.async_add_executor_job(self.local.load)
         calibration = copy.deepcopy(DEFAULT_CALIBRATION)
         calibration.update(stored.get("calibration") or {})
         calibration["regions"] = {
@@ -312,6 +326,8 @@ class GasMeterProfile:
             "meter_id": self.meter_id,
             "meters": self.data["meters"],
             "calibration": self.calibration,
+            "engine": self.engine,
+            "local": self.local.stats(),
             "ai_task_entity": self.option(CONF_AI_TASK_ENTITY, None),
             "storage_dir": str(self.house_root),
             "inbox": str(self.inbox),
@@ -367,8 +383,10 @@ class GasMeterProfile:
                 "ocr": ocr.as_dict() if ocr else None,
             }
             self._judge(rec, ocr)
-            if rec["status"] == STATUS_METER_MISMATCH and self.option(
-                CONF_AUTO_SWITCH_METER, DEFAULT_AUTO_SWITCH_METER
+            if (
+                rec["status"] == STATUS_METER_MISMATCH
+                and rec["detected_meter_id"]
+                and self.option(CONF_AUTO_SWITCH_METER, DEFAULT_AUTO_SWITCH_METER)
             ):
                 await self._async_switch_meter(rec["detected_meter_id"])
                 rec["meter_id"] = self.meter_id
@@ -382,6 +400,8 @@ class GasMeterProfile:
             rec["path"] = final.relative_to(self.storage_root).as_posix()
             self.records.append(rec)
             await self._async_save()
+            if rec["status"] == STATUS_OK:
+                await self._async_learn(rec, loaded.image)
         self._async_updated()
         self._async_after_record(rec)
         return rec
@@ -395,7 +415,11 @@ class GasMeterProfile:
     def _judge(self, rec: dict[str, Any], ocr: OcrResult | None) -> None:
         if ocr is None:
             rec["status"] = STATUS_AWAITING_MANUAL
-            rec["reasons"] = ["No AI Task entity is set: enter the reading by hand"]
+            rec["reasons"] = ["Enter the reading by hand"]
+            return
+        if ocr.needs_teaching:
+            rec["status"] = STATUS_AWAITING_MANUAL
+            rec["reasons"] = list(ocr.errors)
             return
         prev = self._previous_accepted(rec["meter_id"], rec["taken_at"], rec["id"])
         verdict = judge_reading(
@@ -445,9 +469,11 @@ class GasMeterProfile:
         return out
 
     async def _async_ocr(self, image: Any) -> OcrResult | None:
-        """Read the image with the AI Task entity, or None in manual mode."""
+        """Read the image with the chosen engine, or None in manual mode."""
+        if self.engine == ENGINE_LOCAL:
+            return await self._async_read_local(image)
         entity_id = self.option(CONF_AI_TASK_ENTITY, None)
-        if not entity_id:
+        if self.engine == ENGINE_MANUAL or not entity_id:
             return None
         files: list[tuple[Path, str]] = []
         try:
@@ -487,19 +513,81 @@ class GasMeterProfile:
                     _unlink_all, [p for p, _ in files]
                 )
 
-    async def async_reprocess(
-        self, record_id: str, commit: bool
-    ) -> dict[str, Any]:
-        """Read a stored photo again with the current calibration."""
-        rec = self.record(record_id)
+    def _digit_counts(self) -> tuple[int, int] | None:
+        cal = self.calibration
+        if not cal.get("integer_digits"):
+            return None
+        return int(cal["integer_digits"]), int(cal.get("decimal_digits") or 0)
+
+    async def _async_read_local(self, image: Any) -> OcrResult:
+        """Read with the built-in reader; nothing leaves Home Assistant."""
+        counts = self._digit_counts()
+        if counts is None or self.local.reference is None:
+            return OcrResult(
+                errors=["Calibrate first: draw the reading region and set the digit counts"],
+                needs_teaching=True,
+            )
+        try:
+            res = await self.hass.async_add_executor_job(
+                self.local.read, image, counts[0], counts[1], self.meter_id
+            )
+        except Exception as err:
+            _LOGGER.exception("Local reading of the gas meter photo failed")
+            return OcrResult(errors=[f"Unexpected error: {err}"])
+        return OcrResult(
+            value=res.value,
+            raw_reading=res.raw,
+            readable=res.confident,
+            errors=res.errors,
+            meter_changed=res.meter_changed,
+            needs_teaching=res.value is None and not res.meter_changed,
+            details={
+                "engine": ENGINE_LOCAL,
+                "alignment": res.alignment_score,
+                "meter_similarity": res.meter_score,
+                "digits": res.digits,
+            },
+        )
+
+    async def _async_learn(self, rec: dict[str, Any], image: Any | None = None) -> None:
+        """Teach the local reader the digits of an accepted photo."""
+        counts = self._digit_counts()
+        if (
+            self.engine != ENGINE_LOCAL
+            or counts is None
+            or self.local.reference is None
+            or rec.get("value") is None
+            or not rec.get("path")
+        ):
+            return
+        try:
+            if image is None:
+                image = await self._async_load_image(rec)
+            added = await self.hass.async_add_executor_job(
+                self.local.learn, image, rec["value"], counts[0], counts[1]
+            )
+        except (OSError, ValueError, HomeAssistantError) as err:
+            _LOGGER.warning("Could not learn from reading %s: %s", rec["id"], err)
+            return
+        _LOGGER.debug("Learned %s digit samples from %s", added, rec["id"])
+
+    async def _async_load_image(self, rec: dict[str, Any]) -> Any:
         path = self.abs_path(rec)
         if path is None:
             raise HomeAssistantError("This reading has no photo")
         data = await self.hass.async_add_executor_job(path.read_bytes)
         loaded = await self.hass.async_add_executor_job(ph.load_photo, data)
-        ocr = await self._async_ocr(loaded.image)
+        return loaded.image
+
+    async def async_reprocess(
+        self, record_id: str, commit: bool
+    ) -> dict[str, Any]:
+        """Read a stored photo again with the current calibration."""
+        rec = self.record(record_id)
+        image = await self._async_load_image(rec)
+        ocr = await self._async_ocr(image)
         if ocr is None:
-            raise HomeAssistantError("Set an AI Task entity in the profile options first")
+            raise HomeAssistantError("Manual mode: choose a reading engine in the profile options")
         trial = {**rec, "meter_id": self.meter_id, "detected_meter_id": ocr.meter_id}
         trial["value"] = ocr.value
         self._judge(trial, ocr)
@@ -527,20 +615,27 @@ class GasMeterProfile:
         value: float | None = None,
         accept_meter_id: bool = False,
         reject: bool = False,
+        new_meter_id: str | None = None,
     ) -> dict[str, Any]:
-        """A person confirms, corrects or rejects a reading."""
+        """A person confirms, corrects or rejects a reading.
+
+        accept_meter_id takes the id read from the photo as the new meter;
+        new_meter_id records a replacement with an id the person typed.
+        """
+        switched = False
         async with self._lock:
             rec = self.record(record_id)
             if reject:
                 rec["status"] = STATUS_REJECTED
                 rec["reasons"] = ["Rejected by user"]
             else:
-                if accept_meter_id:
-                    detected = rec.get("detected_meter_id")
-                    if not detected:
-                        raise HomeAssistantError("No meter id was read from this photo")
-                    await self._async_switch_meter(detected)
-                    rec["meter_id"] = detected
+                if accept_meter_id or new_meter_id:
+                    meter = ph.normalize_meter_id(new_meter_id) or rec.get("detected_meter_id")
+                    if not meter:
+                        raise HomeAssistantError("Enter the id of the new meter")
+                    await self._async_switch_meter(meter)
+                    rec["meter_id"] = meter
+                    switched = True
                 if value is not None:
                     rec["value"] = round(float(value), 6)
                     rec["manual"] = True
@@ -550,6 +645,13 @@ class GasMeterProfile:
                 rec["reasons"] = ["Confirmed by user"]
             rec["resolved_at"] = dt_util.now().isoformat()
             await self._async_save()
+        if rec["status"] == STATUS_OK and rec.get("path"):
+            image = await self._async_load_image(rec)
+            if switched:
+                await self.hass.async_add_executor_job(
+                    self.local.set_meter_reference, image, self.meter_id
+                )
+            await self._async_learn(rec, image)
         self._async_updated()
         self._async_after_record(rec)
         return rec
@@ -601,8 +703,14 @@ class GasMeterProfile:
             meters.append({"meter_id": new_id, "since": dt_util.now().isoformat()})
             await self._async_save()
 
-    async def async_save_calibration(self, calibration: dict[str, Any]) -> None:
-        """Store new rotation, regions and digit counts."""
+    async def async_save_calibration(
+        self, calibration: dict[str, Any], record_id: str | None = None
+    ) -> None:
+        """Store new rotation, regions and digit counts.
+
+        The photo the regions were drawn on (record_id, else the last photo)
+        becomes the local reader's reference for aligning new photos.
+        """
         merged = copy.deepcopy(self.calibration)
         for key in ("rotation", "integer_digits", "decimal_digits", "meter_id_hint"):
             if key in calibration:
@@ -613,9 +721,45 @@ class GasMeterProfile:
                 if value is not None and not ph.valid_region(value):
                     raise HomeAssistantError(f"Region {region} is outside the photo")
                 merged["regions"][region] = value
+        if ph.valid_region(merged["regions"].get(REGION_READING)):
+            local = self.engine == ENGINE_LOCAL
+            rec = self.record(record_id) if record_id else self.last_photo
+            if local and (rec is None or not rec.get("path")):
+                raise HomeAssistantError("Upload a photo first")
+            if local and not merged.get("integer_digits"):
+                raise HomeAssistantError("Set the number of whole-number digits")
+            if rec is not None and rec.get("path"):
+                # Kept for every engine, so switching to the built-in one later works.
+                image = await self._async_load_image(rec)
+                try:
+                    await self.hass.async_add_executor_job(
+                        self.local.set_reference, image, merged, self.meter_id
+                    )
+                except ValueError as err:
+                    raise HomeAssistantError(str(err)) from err
         self.data["calibration"] = merged
         await self._async_save()
         self._async_updated()
+        if self.engine == ENGINE_LOCAL and self.local.reference is not None:
+            # Past confirmed photos teach the reader right away.
+            self.entry.async_create_background_task(
+                self.hass, self.async_relearn(), f"{DOMAIN}_relearn"
+            )
+
+    async def async_forget_digits(self) -> None:
+        """Drop everything the local reader learned."""
+        await self.hass.async_add_executor_job(self.local.forget_digits)
+        self._async_updated()
+
+    async def async_relearn(self) -> int:
+        """Learn again from all accepted photos (after a new calibration)."""
+        count = 0
+        for rec in list(self.records):
+            if rec["status"] == STATUS_OK and rec.get("path"):
+                await self._async_learn(rec)
+                count += 1
+        self._async_updated()
+        return count
 
     async def async_calibration_image(
         self, record_id: str | None, rotation: int | None

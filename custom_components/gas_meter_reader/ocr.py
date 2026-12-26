@@ -41,6 +41,9 @@ class OcrResult:
     readable: bool = False
     notes: str = ""
     errors: list[str] = field(default_factory=list)
+    meter_changed: bool = False
+    needs_teaching: bool = False
+    details: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize for storage."""
@@ -51,6 +54,8 @@ class OcrResult:
             "readable": self.readable,
             "notes": self.notes,
             "errors": list(self.errors),
+            "meter_changed": self.meter_changed,
+            "details": self.details,
         }
 
 
@@ -168,20 +173,30 @@ def judge_reading(
 ) -> Verdict:
     """Decide the status of a new reading against the last accepted one."""
     reasons = list(ocr.errors)
-    if ocr.value is None or not ocr.readable:
-        if ocr.notes:
-            reasons.append(ocr.notes)
+    if ocr.notes:
+        reasons.append(ocr.notes)
+    if ocr.value is None:
         return Verdict(STATUS_OCR_FAILED, reasons or ["The reading could not be read"])
 
     expected = normalize_meter_id(expected_meter_id)
     if ocr.meter_id and expected and ocr.meter_id != expected:
         reasons.append(f"Meter id on photo is {ocr.meter_id}, profile has {expected}")
         return Verdict(STATUS_METER_MISMATCH, reasons)
+    if ocr.meter_changed:
+        reasons.append(
+            f"The serial number area looks different from meter {expected}:"
+            " was the meter replaced?"
+        )
+        return Verdict(STATUS_METER_MISMATCH, reasons)
+    if not ocr.readable:
+        # A best guess exists: let a person confirm or correct it.
+        return Verdict(STATUS_NEEDS_REVIEW, reasons or ["Some digits are unclear"])
 
     if previous_value is not None:
         if ocr.value < previous_value:
             reasons.append(
                 f"Reading {ocr.value} is lower than the previous {previous_value}"
+                " (misread, or was the meter replaced?)"
             )
         elif previous_time is not None and max_daily_consumption > 0:
             days = max((taken_at - previous_time).total_seconds() / 86400, 1 / 24)

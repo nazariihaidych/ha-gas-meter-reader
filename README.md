@@ -2,32 +2,45 @@
 
 Turns photos of a mechanical gas meter into a Home Assistant gas sensor that works with the Energy dashboard.
 
-You take a photo of the meter. The integration files the photo away, reads the counter and the meter's serial number with an AI model, and updates `sensor.<profile>_gas_reading` (m³, `total_increasing`). It also reminds you when it is time for the next photo.
+You take a photo of the meter, or just type the digits. The integration files the photo away, reads the counter **on your own Home Assistant** and updates `sensor.<profile>_gas_reading` (m³, `total_increasing`). It also reminds you when it is time for the next reading.
 
 ## Features
 
-- **Upload from your phone** in the *Gas meter* sidebar page. It opens the camera directly on a phone.
-- **Readings and meter id from the photo.** The photo is read by Home Assistant's [AI Task](https://www.home-assistant.io/integrations/ai_task/) with whichever AI integration you use: OpenAI, Google Gemini, Anthropic, Ollama and others. Without an AI Task you type the reading, and the photo is still archived.
+- **Photo or digits.** On the *Gas meter* sidebar page, choose 📷 *Photo* (opens the camera on a phone) or ⌨️ *Type digits* (no photo, optional date and time).
+- **Three ways to read a photo**, chosen per profile:
+  - **Built-in (default, private).** Reads on Home Assistant itself; photos never leave it, and nothing extra is installed. See [How the built-in reader works](#how-the-built-in-reader-works).
+  - **AI Task.** Sends the photo to the [AI Task](https://www.home-assistant.io/integrations/ai_task/) integration you choose: OpenAI, Gemini, Anthropic, or Ollama for a local model. It also reads a new meter's serial number as text.
+  - **Manual.** You type every reading; photos are still archived.
 - **Photos renamed and filed**, for example
   `/media/gas_meter_reader/<house id>/2026/2026-12/2026-12-26/2026-12-26_19-04-11_<meter id>.jpg`.
   The time comes from the photo's EXIF data when present, and the meter id is the one read from the photo.
 - **Profiles.** Each profile is one house gas id (your gas account number) with its current meter id. Several houses mean several profiles.
-- **Meter replacement.** When a photo shows a different meter id, the reading waits for you to confirm the new meter (or switches automatically, if you turn that on). You can also change the meter id in the options, the panel or a service. The history of meters is kept.
+- **Meter replacement.** When a photo shows a different meter (a different id with AI Task; a serial-number area that no longer matches with the built-in reader), the reading waits for you to confirm the new meter (or switches automatically, if you turn that on). You can also change the meter id in the options, the panel or a service. The history of meters is kept.
 - **Sanity checks.** A reading lower than the last one, or a jump above *Most gas expected per day*, is held for review instead of going into your statistics.
 - **Reminders** when the last photo is older than N days, at a set time, repeated every N days until you upload. They go to Home Assistant notifications and/or any `notify.*` services, for example the mobile app. Tapping the notification opens the panel.
 - **Calibration.** Draw boxes over the counter digits and the serial number, set the rotation and the digit counts, and test on the last photo. Only the close-ups go to the model, which makes reading more accurate.
 - **Inbox folder.** Photos dropped into `<photo folder>/<house id>/inbox` are read automatically. You can drop them with *Media → My media → Upload*, Samba, Syncthing, a Telegram automation and so on.
 
+## How the built-in reader works
+
+1. **Calibrate once.** After the first photo, open *Calibrate*. Draw a box around all counter drums, including the red ones, and a box around the serial number. Then set the number of whole-number and red digits. The dividers drawn on the box must fall between the drums. The photo you calibrate on becomes the **reference**.
+2. **Alignment.** Each new photo is lined up with the reference, which handles small differences in position, distance and tilt (about ±6°). Shoot from roughly the same spot each time.
+3. **Learning.** It does not ship a pretrained model. It learns what each digit looks like **on your meter** from the readings you confirm or correct. Until it has seen all ten digits (usually 3–6 photos), every reading is a suggestion you confirm with one tap. After that, clear readings are accepted on their own.
+4. **Turning drums.** A drum between two numbers is resolved from the drum to its right. Anything unclear is held for review with the best guess filled in.
+5. **Meter check.** The serial-number area is compared with that of the current meter. If it looks different, you are asked whether the meter was replaced, and you type the new id once.
+
+It uses only numpy and Pillow, which Home Assistant already ships. A 12 MP photo takes about half a second on a desktop and a few seconds on a Raspberry Pi. The learned data is in `.storage/gas_meter_reader/<entry id>/`; *Calibrate → Forget learned digits* starts over.
+
 ## Install
 
 1. In HACS, open *⋮ → Custom repositories*, add this repository with the *Integration* category, and install **Gas Meter Reader**.
 2. Restart Home Assistant.
-3. Set up an AI integration that supports AI Task and image attachments, for example *OpenAI Conversation*, *Google Generative AI*, *Anthropic* or *Ollama* with a vision model.
+3. Only for the AI Task engine: set up an AI integration that supports AI Task and image attachments.
 4. Go to *Settings → Devices & services → Add integration → Gas Meter Reader*. Enter:
    - **House gas id**: your gas account or personal account number. It names the photo folder and must be unique per profile.
    - **Meter id**: the serial number printed on the meter.
-   - **AI Task entity**: optional.
-5. Open **Gas meter** in the sidebar, take the first photo, then open **Calibrate** to draw the two regions.
+   - **How photos are read**: *Built-in* (default), *AI Task* or *Manual*.
+5. Open **Gas meter** in the sidebar, take the first photo, then open **Calibrate** to draw the two regions. With the built-in reader, confirm the first few readings so it can learn.
 
 Requires Home Assistant 2025.8 or newer.
 
@@ -36,7 +49,8 @@ Requires Home Assistant 2025.8 or newer.
 | Option | Default | |
 |---|---|---|
 | Installed meter id | — | Change it when the meter is replaced. |
-| AI Task entity | — | Empty means manual mode. |
+| How photos are read | Built-in | Built-in / AI Task / Manual |
+| AI Task entity | — | Only for the AI Task engine. |
 | Photo folder | `<media>/gas_meter_reader` | Must be inside a media folder so that the AI Task can read the photos. Changing it does not move old photos. |
 | Use the time stored in the photo | on | Falls back to upload time if the EXIF time is missing or implausible. |
 | Switch to a new meter id automatically | off | |

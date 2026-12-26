@@ -19,6 +19,7 @@ from homeassistant.helpers import selector
 from .const import (
     CONF_AI_TASK_ENTITY,
     CONF_AUTO_SWITCH_METER,
+    CONF_ENGINE,
     CONF_HOUSE_ID,
     CONF_MAX_DAILY_CONSUMPTION,
     CONF_METER_ID,
@@ -40,10 +41,16 @@ from .const import (
     DEFAULT_REMINDER_TIME,
     DEFAULT_USE_EXIF_TIME,
     DOMAIN,
+    ENGINE_AI_TASK,
+    ENGINE_LOCAL,
+    ENGINES,
 )
 from .manager import default_storage_dir
 from .photo import normalize_meter_id, safe_component
 
+_ENGINE_SELECTOR = selector.SelectSelector(
+    selector.SelectSelectorConfig(options=ENGINES, translation_key=CONF_ENGINE)
+)
 _AI_TASK_SELECTOR = selector.EntitySelector(selector.EntitySelectorConfig(domain="ai_task"))
 
 
@@ -73,11 +80,19 @@ class GasMeterConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors[CONF_HOUSE_ID] = "invalid_house_id"
             elif not meter_id:
                 errors[CONF_METER_ID] = "invalid_meter_id"
+            elif (
+                user_input.get(CONF_ENGINE) == ENGINE_AI_TASK
+                and not user_input.get(CONF_AI_TASK_ENTITY)
+            ):
+                errors[CONF_AI_TASK_ENTITY] = "ai_task_required"
             else:
                 await self.async_set_unique_id(house_id)
                 self._abort_if_unique_id_configured()
                 name = str(user_input.get(CONF_PROFILE_NAME) or "").strip() or f"Gas {house_id}"
-                options: dict[str, Any] = {CONF_METER_ID: meter_id}
+                options: dict[str, Any] = {
+                    CONF_METER_ID: meter_id,
+                    CONF_ENGINE: user_input.get(CONF_ENGINE, ENGINE_LOCAL),
+                }
                 if user_input.get(CONF_AI_TASK_ENTITY):
                     options[CONF_AI_TASK_ENTITY] = user_input[CONF_AI_TASK_ENTITY]
                 return self.async_create_entry(
@@ -91,6 +106,7 @@ class GasMeterConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Optional(CONF_PROFILE_NAME): selector.TextSelector(),
                 vol.Required(CONF_HOUSE_ID): selector.TextSelector(),
                 vol.Required(CONF_METER_ID): selector.TextSelector(),
+                vol.Required(CONF_ENGINE, default=ENGINE_LOCAL): _ENGINE_SELECTOR,
                 vol.Optional(CONF_AI_TASK_ENTITY): _AI_TASK_SELECTOR,
             }
         )
@@ -119,12 +135,22 @@ class GasMeterOptionsFlow(OptionsFlow):
             storage_dir = str(user_input.get(CONF_STORAGE_DIR) or "").strip()
             if not meter_id:
                 errors[CONF_METER_ID] = "invalid_meter_id"
+            elif (
+                user_input.get(CONF_ENGINE) == ENGINE_AI_TASK
+                and not user_input.get(CONF_AI_TASK_ENTITY)
+            ):
+                errors[CONF_AI_TASK_ENTITY] = "ai_task_required"
             elif storage_dir and not _in_media_dir(self.hass, storage_dir):
                 errors[CONF_STORAGE_DIR] = "not_in_media_dir"
             else:
                 options = {**user_input, CONF_METER_ID: meter_id, CONF_STORAGE_DIR: storage_dir}
                 # Cleared optional fields are left out of user_input.
                 options.setdefault(CONF_AI_TASK_ENTITY, None)
+                options.setdefault(
+                    CONF_ENGINE,
+                    current.get(CONF_ENGINE)
+                    or (ENGINE_AI_TASK if options[CONF_AI_TASK_ENTITY] else ENGINE_LOCAL),
+                )
                 options.setdefault(CONF_NOTIFY_SERVICES, [])
                 return self.async_create_entry(data=options)
             current = {**current, **user_input}
@@ -135,6 +161,7 @@ class GasMeterOptionsFlow(OptionsFlow):
         schema = vol.Schema(
             {
                 vol.Required(CONF_METER_ID): selector.TextSelector(),
+                vol.Optional(CONF_ENGINE): _ENGINE_SELECTOR,
                 vol.Optional(CONF_AI_TASK_ENTITY): _AI_TASK_SELECTOR,
                 vol.Optional(CONF_STORAGE_DIR): selector.TextSelector(),
                 vol.Required(CONF_USE_EXIF_TIME, default=DEFAULT_USE_EXIF_TIME): selector.BooleanSelector(),
@@ -163,6 +190,9 @@ class GasMeterOptionsFlow(OptionsFlow):
             }
         )
         suggested = {k: v for k, v in current.items() if v is not None}
+        suggested.setdefault(
+            CONF_ENGINE, ENGINE_AI_TASK if current.get(CONF_AI_TASK_ENTITY) else ENGINE_LOCAL
+        )
         if not suggested.get(CONF_STORAGE_DIR):
             suggested[CONF_STORAGE_DIR] = default_storage_dir(self.hass)
         return self.async_show_form(

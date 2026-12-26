@@ -14,6 +14,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     DOMAIN,
+    MODEL_DIR,
     PANEL_COMPONENT,
     PANEL_ICON,
     PANEL_TITLE,
@@ -82,3 +83,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: GasMeterConfigEntry) ->
         entry.runtime_data.async_unload()
     return unloaded
 
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: GasMeterConfigEntry) -> None:
+    """Delete what the local reader learned; photos are kept."""
+    import shutil  # noqa: PLC0415
+
+    folder = Path(hass.config.path(".storage", MODEL_DIR, entry.entry_id))
+    await hass.async_add_executor_job(shutil.rmtree, folder, True)

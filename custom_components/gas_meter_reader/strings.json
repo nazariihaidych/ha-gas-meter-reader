@@ -8,16 +8,19 @@
           "profile_name": "Profile name",
           "house_id": "House gas id (personal account number)",
           "meter_id": "Meter id (serial number)",
-          "ai_task_entity": "AI Task entity that reads the photos"
+          "engine": "How photos are read",
+          "ai_task_entity": "AI Task entity (only for the AI engine)"
         },
         "data_description": {
-          "ai_task_entity": "Set up an AI integration with AI Task support first (OpenAI, Google Gemini, Anthropic, Ollama...). Leave empty to type readings by hand."
+          "engine": "Built-in reads on this Home Assistant and learns your meter's digits from the readings you confirm; photos never leave it. AI Task sends photos to the AI integration you choose. Manual: you type every reading.",
+          "ai_task_entity": "Needed only when photos are read with AI Task."
         }
       }
     },
     "error": {
       "invalid_house_id": "Enter the house gas id.",
-      "invalid_meter_id": "Enter the meter id: letters and digits."
+      "invalid_meter_id": "Enter the meter id: letters and digits.",
+      "ai_task_required": "Choose an AI Task entity, or another way to read photos."
     },
     "abort": {
       "already_configured": "A profile for this house gas id already exists."
@@ -29,7 +32,8 @@
         "title": "Gas meter profile",
         "data": {
           "meter_id": "Installed meter id",
-          "ai_task_entity": "AI Task entity that reads the photos",
+          "engine": "How photos are read",
+          "ai_task_entity": "AI Task entity (only for the AI engine)",
           "storage_dir": "Photo folder",
           "use_exif_time": "Use the time stored in the photo",
           "auto_switch_meter": "Switch to a new meter id automatically",
@@ -45,20 +49,28 @@
           "meter_id": "Change it when the meter is replaced; the old id stays in the history.",
           "storage_dir": "Must be inside a media folder so the AI Task can see the photos. Photos are kept in <house id>/YYYY/YYYY-MM/YYYY-MM-DD.",
           "auto_switch_meter": "Off: a different id on a photo waits for your confirmation.",
-          "max_daily_consumption": "A larger jump between two photos is held for review."
+          "max_daily_consumption": "A larger jump between two photos is held for review.",
+          "engine": "Built-in reads on this Home Assistant and learns your meter's digits from the readings you confirm; photos never leave it. AI Task sends photos to the AI integration you choose. Manual: you type every reading."
         }
       }
     },
     "error": {
       "invalid_meter_id": "Enter the meter id: letters and digits.",
-      "not_in_media_dir": "This folder is not inside a Home Assistant media folder."
+      "not_in_media_dir": "This folder is not inside a Home Assistant media folder.",
+      "ai_task_required": "Choose an AI Task entity, or another way to read photos."
     }
   },
   "entity": {
     "sensor": {
-      "reading": { "name": "Gas reading" },
-      "meter_id": { "name": "Meter id" },
-      "last_photo_time": { "name": "Last photo" },
+      "reading": {
+        "name": "Gas reading"
+      },
+      "meter_id": {
+        "name": "Meter id"
+      },
+      "last_photo_time": {
+        "name": "Last photo"
+      },
       "status": {
         "name": "Reading status",
         "state": {
@@ -72,7 +84,9 @@
       }
     },
     "image": {
-      "last_photo": { "name": "Meter photo" }
+      "last_photo": {
+        "name": "Meter photo"
+      }
     }
   },
   "services": {
@@ -80,34 +94,73 @@
       "name": "Process photo",
       "description": "Store and read a meter photo from a file.",
       "fields": {
-        "config_entry_id": { "name": "Profile", "description": "Gas meter profile." },
-        "file_path": { "name": "File path", "description": "Photo file; must be in a media folder or allowlist_external_dirs." },
-        "delete_source": { "name": "Delete source", "description": "Delete the file after it is stored." }
+        "config_entry_id": {
+          "name": "Profile",
+          "description": "Gas meter profile."
+        },
+        "file_path": {
+          "name": "File path",
+          "description": "Photo file; must be in a media folder or allowlist_external_dirs."
+        },
+        "delete_source": {
+          "name": "Delete source",
+          "description": "Delete the file after it is stored."
+        }
       }
     },
     "set_reading": {
       "name": "Set reading",
       "description": "Enter a reading by hand, or correct the reading of a photo.",
       "fields": {
-        "config_entry_id": { "name": "Profile", "description": "Gas meter profile." },
-        "reading": { "name": "Reading", "description": "Reading in m³, for example 01234.567." },
-        "record_id": { "name": "Record id", "description": "Correct this photo's reading instead of adding a new one." },
-        "taken_at": { "name": "Taken at", "description": "When the reading was taken; now if empty." }
+        "config_entry_id": {
+          "name": "Profile",
+          "description": "Gas meter profile."
+        },
+        "reading": {
+          "name": "Reading",
+          "description": "Reading in m³, for example 01234.567."
+        },
+        "record_id": {
+          "name": "Record id",
+          "description": "Correct this photo's reading instead of adding a new one."
+        },
+        "taken_at": {
+          "name": "Taken at",
+          "description": "When the reading was taken; now if empty."
+        }
       }
     },
     "set_meter_id": {
       "name": "Set meter id",
       "description": "Record that the meter was replaced.",
       "fields": {
-        "config_entry_id": { "name": "Profile", "description": "Gas meter profile." },
-        "meter_id": { "name": "Meter id", "description": "Id of the new meter." }
+        "config_entry_id": {
+          "name": "Profile",
+          "description": "Gas meter profile."
+        },
+        "meter_id": {
+          "name": "Meter id",
+          "description": "Id of the new meter."
+        }
       }
     },
     "send_reminder": {
       "name": "Send reminder",
       "description": "Send the photo reminder now.",
       "fields": {
-        "config_entry_id": { "name": "Profile", "description": "Gas meter profile." }
+        "config_entry_id": {
+          "name": "Profile",
+          "description": "Gas meter profile."
+        }
+      }
+    }
+  },
+  "selector": {
+    "engine": {
+      "options": {
+        "local": "Built-in, on this Home Assistant (private)",
+        "ai_task": "AI Task (sends photos to an AI integration)",
+        "manual": "Manual: I type the readings"
       }
     }
   }

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import aiohttp
 from PIL import Image
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from homeassistant.config_entries import SOURCE_USER
@@ -305,3 +306,80 @@ def test_structure_converts_for_llm_providers() -> None:
     out = convert(schema, custom_serializer=llm.selector_serializer)
     assert out["properties"]["integer_digits"]["type"] == "string"
     assert out["properties"]["readable"]["type"] == "boolean"
+
+
+async def test_local_engine_learns_then_reads(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client
+) -> None:
+    """Built-in engine: calibrate, teach two readings, then read on its own."""
+    from .meter_images import COUNTER, SERIAL, as_jpeg, meter_photo, region
+
+    entry = await _setup(hass, ai=False)
+    assert entry.runtime_data.engine == "local"
+    client = await hass_client()
+    ws = await hass_ws_client(hass)
+
+    first = await _upload(client, entry.entry_id, as_jpeg(meter_photo("01234567")))
+    assert first["status"] == "awaiting_manual"
+    assert "Calibrate" in first["reasons"][0]
+
+    await ws.send_json({
+        "id": 1, "type": f"{DOMAIN}/save_calibration", "entry_id": entry.entry_id,
+        "record_id": first["id"],
+        "calibration": {"integer_digits": 5, "decimal_digits": 3,
+                        "regions": {"reading": region(COUNTER), "meter_id": region(SERIAL, pad=10)}},
+    })
+    assert (await ws.receive_json())["success"]
+
+    await ws.send_json({"id": 2, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id,
+                        "record_id": first["id"], "value": "01234.567"})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+
+    second = await _upload(client, entry.entry_id, as_jpeg(meter_photo("01289345", dx=15)))
+    # Digits 8 and 9 were never seen: the guess is held for review and corrected.
+    assert second["status"] == "needs_review"
+    assert any("8, 9" in r for r in second["reasons"])
+    await ws.send_json({"id": 3, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id,
+                        "record_id": second["id"], "value": "1289.345"})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+    assert all(entry.runtime_data.local.stats()["digits_learned"].values())
+
+    third = await _upload(client, entry.entry_id, as_jpeg(meter_photo("01289412", dx=-20, dy=10)))
+    assert third["status"] == "ok", third["reasons"]
+    assert third["value"] == pytest.approx(1289.412)
+    assert third["ocr"]["details"]["engine"] == "local"
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.home_gas_reading").state == "1289.412"
+
+    # A different meter: the serial number area no longer matches.
+    fourth = await _upload(
+        client, entry.entry_id, as_jpeg(meter_photo("00000120", serial="No 99 0613 2"))
+    )
+    assert fourth["status"] == "meter_mismatch"
+    await ws.send_json({"id": 4, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id,
+                        "record_id": fourth["id"], "new_meter_id": "No 990613-2"})
+    msg = await ws.receive_json()
+    assert msg["success"], msg
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.home_meter_id").state == "NO9906132"
+    assert hass.states.get("sensor.home_gas_reading").state == "0.12"
+    assert entry.runtime_data.local.stats()["meter_reference"] == "NO9906132"
+
+
+async def test_type_digits_with_time(hass: HomeAssistant, media_dir: Path, hass_ws_client) -> None:
+    entry = await _setup(hass, ai=False)
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/manual_reading", "entry_id": entry.entry_id,
+                        "value": "00321,5", "taken_at": "2026-12-20T08:30"})
+    msg = await ws.receive_json()
+    assert msg["success"], msg
+    assert msg["result"]["taken_at"].startswith("2026-12-20T08:30")
+    assert msg["result"]["path"] is None
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.home_gas_reading").state == "321.5"
+
+    await ws.send_json({"id": 2, "type": f"{DOMAIN}/manual_reading", "entry_id": entry.entry_id,
+                        "value": "1", "taken_at": "2999-01-01T00:00"})
+    assert not (await ws.receive_json())["success"]

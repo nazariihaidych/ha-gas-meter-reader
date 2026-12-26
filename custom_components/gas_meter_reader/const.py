@@ -13,6 +13,7 @@ CONF_METER_ID: Final = "meter_id"
 CONF_PROFILE_NAME: Final = "profile_name"
 
 # Options
+CONF_ENGINE: Final = "engine"
 CONF_AI_TASK_ENTITY: Final = "ai_task_entity"
 CONF_STORAGE_DIR: Final = "storage_dir"
 CONF_USE_EXIF_TIME: Final = "use_exif_time"
@@ -24,6 +25,11 @@ CONF_REMINDER_TIME: Final = "reminder_time"
 CONF_REMINDER_REPEAT_DAYS: Final = "reminder_repeat_days"
 CONF_NOTIFY_SERVICES: Final = "notify_services"
 CONF_PERSISTENT_NOTIFICATION: Final = "persistent_notification"
+
+ENGINE_LOCAL: Final = "local"
+ENGINE_AI_TASK: Final = "ai_task"
+ENGINE_MANUAL: Final = "manual"
+ENGINES: Final = [ENGINE_LOCAL, ENGINE_AI_TASK, ENGINE_MANUAL]
 
 DEFAULT_USE_EXIF_TIME: Final = True
 DEFAULT_AUTO_SWITCH_METER: Final = False
@@ -37,6 +43,7 @@ DEFAULT_PERSISTENT_NOTIFICATION: Final = True
 STORAGE_SUBDIR: Final = "gas_meter_reader"
 INBOX_DIR: Final = "inbox"
 WORK_DIR: Final = ".work"
+MODEL_DIR: Final = "gas_meter_reader"  # under <config>/.storage, never in media
 INBOX_SCAN_INTERVAL_SECONDS: Final = 60
 
 STORE_VERSION: Final = 1

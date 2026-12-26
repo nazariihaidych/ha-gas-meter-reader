@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 import voluptuous as vol
@@ -9,6 +10,7 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, REGIONS
 from .manager import get_profile, loaded_profiles
@@ -39,6 +41,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_manual_reading,
         ws_set_meter_id,
         ws_send_reminder,
+        ws_learning,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -76,6 +79,7 @@ def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnection, 
     {
         vol.Required("type"): f"{DOMAIN}/save_calibration",
         vol.Required("entry_id"): str,
+        vol.Optional("record_id"): vol.Any(None, str),
         vol.Required("calibration"): vol.Schema(
             {
                 vol.Optional("rotation"): vol.In([0, 90, 180, 270]),
@@ -93,7 +97,7 @@ async def ws_save_calibration(hass: HomeAssistant, connection: websocket_api.Act
     """Store calibration."""
     try:
         profile = get_profile(hass, msg["entry_id"])
-        await profile.async_save_calibration(msg["calibration"])
+        await profile.async_save_calibration(msg["calibration"], msg.get("record_id"))
     except HomeAssistantError as err:
         _error(connection, msg["id"], err)
         return
@@ -128,6 +132,7 @@ async def ws_reprocess(hass: HomeAssistant, connection: websocket_api.ActiveConn
         vol.Optional("value"): vol.Any(None, str, vol.Coerce(float)),
         vol.Optional("accept_meter_id", default=False): bool,
         vol.Optional("reject", default=False): bool,
+        vol.Optional("new_meter_id"): vol.Any(None, str),
     }
 )
 @websocket_api.async_response
@@ -138,7 +143,11 @@ async def ws_resolve(hass: HomeAssistant, connection: websocket_api.ActiveConnec
         parsed = None if value in (None, "") else parse_manual_reading(value)
         profile = get_profile(hass, msg["entry_id"])
         record = await profile.async_resolve(
-            msg["record_id"], parsed, msg["accept_meter_id"], msg["reject"]
+            msg["record_id"],
+            parsed,
+            msg["accept_meter_id"],
+            msg["reject"],
+            msg.get("new_meter_id") or None,
         )
     except (HomeAssistantError, ValueError) as err:
         _error(connection, msg["id"], err)
@@ -151,6 +160,7 @@ async def ws_resolve(hass: HomeAssistant, connection: websocket_api.ActiveConnec
         vol.Required("type"): f"{DOMAIN}/manual_reading",
         vol.Required("entry_id"): str,
         vol.Required("value"): vol.Any(str, vol.Coerce(float)),
+        vol.Optional("taken_at"): vol.Any(None, str),
     }
 )
 @websocket_api.async_response
@@ -158,7 +168,16 @@ async def ws_manual_reading(hass: HomeAssistant, connection: websocket_api.Activ
     """Add a reading without a photo."""
     try:
         profile = get_profile(hass, msg["entry_id"])
-        record = await profile.async_add_manual_reading(parse_manual_reading(msg["value"]))
+        taken_at = dt_util.parse_datetime(msg["taken_at"]) if msg.get("taken_at") else None
+        if msg.get("taken_at") and taken_at is None:
+            raise ValueError("taken_at is not a date and time")
+        if taken_at is not None and taken_at.tzinfo is None:
+            taken_at = taken_at.replace(tzinfo=dt_util.get_default_time_zone())
+        if taken_at is not None and taken_at > dt_util.now() + timedelta(minutes=5):
+            raise ValueError("The reading time is in the future")
+        record = await profile.async_add_manual_reading(
+            parse_manual_reading(msg["value"]), taken_at
+        )
     except (HomeAssistantError, ValueError) as err:
         _error(connection, msg["id"], err)
         return
@@ -201,3 +220,26 @@ async def ws_send_reminder(hass: HomeAssistant, connection: websocket_api.Active
         _error(connection, msg["id"], err)
         return
     connection.send_result(msg["id"], True)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/learning",
+        vol.Required("entry_id"): str,
+        vol.Required("action"): vol.In(["relearn", "forget"]),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_learning(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Learn again from all accepted photos, or forget the learned digits."""
+    try:
+        profile = get_profile(hass, msg["entry_id"])
+        if msg["action"] == "forget":
+            await profile.async_forget_digits()
+        else:
+            await profile.async_relearn()
+    except HomeAssistantError as err:
+        _error(connection, msg["id"], err)
+        return
+    connection.send_result(msg["id"], profile.local.stats())

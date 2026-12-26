@@ -22,6 +22,14 @@ const fmtTime = (iso) => {
   return isNaN(d) ? iso : d.toLocaleString();
 };
 
+const ENGINE_LABELS = { local: "Built-in (private)", ai_task: "AI Task", manual: "Manual" };
+
+const nowLocalInput = () => {
+  const d = new Date();
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 16);
+};
+
 const fmtValue = (v, decimals = 3) => (v === null || v === undefined ? "—" : Number(v).toFixed(decimals));
 
 class GasMeterReaderPanel extends HTMLElement {
@@ -40,6 +48,7 @@ class GasMeterReaderPanel extends HTMLElement {
     this._calRegion = "reading";
     this._drag = null;
     this._loaded = false;
+    this._addMode = localStorage.getItem(`${DOMAIN}_add_mode`) || "photo";
   }
 
   set hass(hass) {
@@ -159,10 +168,12 @@ class GasMeterReaderPanel extends HTMLElement {
     });
   }
 
-  async _manual(value) {
+  async _manual(value, takenAt) {
     const p = this.profile;
     await this._run(async () => {
-      await this._ws("manual_reading", { entry_id: p.entry_id, value });
+      const data = { entry_id: p.entry_id, value };
+      if (takenAt) data.taken_at = new Date(takenAt).toISOString();
+      await this._ws("manual_reading", data);
       this._message = { text: "Reading saved." };
     });
   }
@@ -183,12 +194,21 @@ class GasMeterReaderPanel extends HTMLElement {
     });
   }
 
+  async _learning(action) {
+    const p = this.profile;
+    await this._run(async () => {
+      await this._ws("learning", { entry_id: p.entry_id, action });
+      this._message = { text: action === "forget" ? "Learned digits deleted." : "Learned from past readings." };
+    });
+  }
+
   async _saveCalibration() {
     const p = this.profile;
     const c = this._cal;
     await this._run(async () => {
       await this._ws("save_calibration", {
         entry_id: p.entry_id,
+        record_id: p.last_photo?.id || null,
         calibration: {
           rotation: c.rotation,
           integer_digits: c.integer_digits || null,
@@ -265,6 +285,20 @@ class GasMeterReaderPanel extends HTMLElement {
       ctx.font = "bold 14px sans-serif";
       ctx.fillStyle = REGION_COLORS[key];
       ctx.fillText(REGION_LABELS[key], x + 4, Math.max(14, y - 4));
+      const n = (this._cal.integer_digits || 0) + (this._cal.decimal_digits || 0);
+      if (key === "reading" && this._cal.integer_digits && n > 1) {
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = REGION_COLORS[key];
+        for (let i = 1; i < n; i++) {
+          const lx = x + (w * i) / n;
+          ctx.setLineDash(i === this._cal.integer_digits ? [] : [4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(lx, y);
+          ctx.lineTo(lx, y + h);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      }
     }
   }
 
@@ -358,6 +392,7 @@ class GasMeterReaderPanel extends HTMLElement {
     const pending = p.pending
       .map((r) => {
         const mismatch = r.status === "meter_mismatch";
+        const maybeNewMeter = mismatch || r.status === "needs_review";
         return `
         <div class="pending">
           ${r.path ? `<img class="thumb" data-record="${esc(r.id)}" alt="meter photo">` : ""}
@@ -371,6 +406,11 @@ class GasMeterReaderPanel extends HTMLElement {
               ${r.path ? `<button class="flat" data-act="reread" data-record="${esc(r.id)}" ${busy}>Read again</button>` : ""}
               <button class="flat danger" data-act="reject" data-record="${esc(r.id)}" ${busy}>Reject</button>
             </div>
+            ${maybeNewMeter && !r.detected_meter_id ? `
+            <div class="row">
+              <input class="newmeter" data-record="${esc(r.id)}" placeholder="New meter id, if it was replaced">
+              <button class="flat" data-act="new-meter" data-record="${esc(r.id)}" ${busy}>Save as new meter</button>
+            </div>` : ""}
           </div>
         </div>`;
       })
@@ -379,29 +419,33 @@ class GasMeterReaderPanel extends HTMLElement {
     return `
       <div class="card stats">
         <div><div class="sub">Reading</div><div class="big">${fmtValue(last?.value)} <small>m³</small></div><div class="sub">${esc(fmtTime(last?.taken_at))}</div></div>
-        <div><div class="sub">Meter id</div><div class="big">${esc(p.meter_id || "—")}</div><div class="sub">since ${esc(fmtTime(p.meters.at(-1)?.since))}</div></div>
+        <div><div class="sub">Meter id</div><div class="big">${esc(p.meter_id || "—")}</div><div class="sub">since ${esc(fmtTime(p.meters.at(-1)?.since))} · ${esc(ENGINE_LABELS[p.engine] || p.engine)}</div></div>
         <div><div class="sub">Next reminder</div><div class="big small">${p.reminder.enabled ? esc(fmtTime(p.reminder.next_due) === "—" ? "now" : fmtTime(p.reminder.next_due)) : "off"}</div><div class="sub">every ${esc(p.reminder.interval_days)} days at ${esc(String(p.reminder.time).slice(0, 5))}</div></div>
       </div>
 
       <div class="card">
-        <h2>Add a photo</h2>
-        <p class="sub">Photograph the whole meter face, straight on, with the digits and the serial number visible.${p.ai_task_entity ? "" : " No AI Task entity is set, so you will type the reading."}</p>
+        <div class="row between">
+          <h2>Add a reading</h2>
+          <div class="seg">
+            <button class="${this._addMode === "photo" ? "on" : ""}" data-mode="photo">📷 Photo</button>
+            <button class="${this._addMode === "digits" ? "on" : ""}" data-mode="digits">⌨️ Type digits</button>
+          </div>
+        </div>
+        ${this._addMode === "photo" ? `
+        <p class="sub">${this._photoHint(p)}</p>
         <label class="upload ${busy ? "disabled" : ""}">
           <input type="file" id="file" accept="image/jpeg,image/png,image/webp" capture="environment" ${busy}>
-          <span>${this._busy ? "Working…" : "📷 Take or choose a photo"}</span>
-        </label>
+          <span>${this._busy ? "Working…" : "Take or choose a photo"}</span>
+        </label>` : `
+        <p class="sub">Type the numbers from the counter; no photo is stored. Use a dot or comma before the red digits.</p>
+        <div class="row">
+          <input id="manual" inputmode="decimal" placeholder="e.g. 01234.567" autocomplete="off">
+          <input id="manual-time" type="datetime-local" value="${nowLocalInput()}">
+          <button data-act="manual" ${busy}>Save reading</button>
+        </div>`}
       </div>
 
       ${pending ? `<div class="card"><h2>Waiting for you</h2>${pending}</div>` : ""}
-
-      <div class="card">
-        <h2>Without a photo</h2>
-        <div class="row">
-          <input id="manual" inputmode="decimal" placeholder="Reading, m³">
-          <button data-act="manual" ${busy}>Save reading</button>
-          <button class="flat" data-act="remind" ${busy}>Send test reminder</button>
-        </div>
-      </div>
 
       ${this.isAdmin ? `
       <div class="card">
@@ -410,9 +454,21 @@ class GasMeterReaderPanel extends HTMLElement {
         <div class="row">
           <input id="meterid" placeholder="New meter id" value="">
           <button data-act="meterid" ${busy}>Change meter id</button>
+          <button class="flat" data-act="remind" ${busy}>Send test reminder</button>
         </div>
         <p class="sub">Photos are saved in ${esc(p.storage_dir)}/YYYY/YYYY-MM/YYYY-MM-DD. Photos dropped in ${esc(p.inbox)} are read automatically.</p>
       </div>` : ""}`;
+  }
+
+  _photoHint(p) {
+    const base = "Photograph the meter face straight on, from about the same place each time, with the digits sharp.";
+    if (p.engine === "manual") return base + " Manual mode: you will type the reading.";
+    if (p.engine === "ai_task") return base + (p.ai_task_entity ? "" : " No AI Task entity is set, so you will type the reading.");
+    if (!p.local?.calibrated) return base + " Not calibrated yet: after the first photo, open Calibrate.";
+    const missing = Object.entries(p.local.digits_learned).filter(([, c]) => !c).map(([d]) => d);
+    return base + (missing.length
+      ? ` Still learning: confirm a few readings so it sees every digit (not yet seen: ${missing.join(", ")}).`
+      : " Read here on Home Assistant; the photo never leaves it.");
   }
 
   _renderHistory(p) {
@@ -466,8 +522,19 @@ class GasMeterReaderPanel extends HTMLElement {
           <button data-act="save-cal" ${busy}>Save calibration</button>
           <button class="flat" data-act="test-cal" ${busy}>Test on the last photo</button>
         </div>
-        <p class="sub">Test reads the last photo with the <b>saved</b> calibration; save first.</p>
-      </div>`;
+        <p class="sub">Saving makes this photo the reference that new photos are lined up with. Test reads the last photo with the <b>saved</b> calibration.</p>
+      </div>
+      ${p.engine === "local" ? `
+      <div class="card">
+        <h2>Built-in reader</h2>
+        <p class="sub">It learns what each digit looks like on your meter from the readings you confirm or correct. Until it has seen all ten digits, every reading waits for you to confirm it.</p>
+        <div class="digits">${Object.entries(p.local.digits_learned).map(([d, c]) => `<span class="${c ? "" : "missing"}"><b>${d}</b>${c}</span>`).join("")}</div>
+        <div class="row">
+          <button class="flat" data-act="relearn" ${busy}>Learn from past readings</button>
+          <button class="flat danger" data-act="forget" ${busy}>Forget learned digits</button>
+        </div>
+        <p class="sub">Meter id check: ${p.local.meter_reference ? `compares the serial number area with meter ${esc(p.local.meter_reference)}` : "draw the meter id region to detect a replaced meter"}.</p>
+      </div>` : ""}`;
   }
 
   _bind() {
@@ -482,6 +549,13 @@ class GasMeterReaderPanel extends HTMLElement {
     root.querySelectorAll("[data-tab]").forEach((b) =>
       b.addEventListener("click", () => {
         this._tab = b.dataset.tab;
+        this._render();
+      })
+    );
+    root.querySelectorAll("[data-mode]").forEach((b) =>
+      b.addEventListener("click", () => {
+        this._addMode = b.dataset.mode;
+        localStorage.setItem(`${DOMAIN}_add_mode`, this._addMode);
         this._render();
       })
     );
@@ -515,8 +589,17 @@ class GasMeterReaderPanel extends HTMLElement {
             return this._reprocess(id, true);
           case "manual": {
             const v = root.querySelector("#manual").value.trim();
-            return v ? this._manual(v) : this._say("Enter a reading first.", true);
+            const t = root.querySelector("#manual-time")?.value;
+            return v ? this._manual(v, t) : this._say("Enter a reading first.", true);
           }
+          case "new-meter": {
+            const m = root.querySelector(`input.newmeter[data-record="${id}"]`)?.value?.trim();
+            return m ? this._resolve(id, { value: val() || null, new_meter_id: m }) : this._say("Enter the new meter id.", true);
+          }
+          case "relearn":
+            return this._learning("relearn");
+          case "forget":
+            return confirm("Forget all learned digits?") && this._learning("forget");
           case "meterid": {
             const v = root.querySelector("#meterid").value.trim();
             return v ? this._setMeterId(v) : this._say("Enter the new meter id.", true);
@@ -579,6 +662,15 @@ const STYLE = `
   .st { padding:2px 8px; border-radius:10px; font-size:12px; background:var(--secondary-background-color); }
   .st.ok { background:#43a04733; } .st.rejected { opacity:.6; }
   .st.needs_review, .st.meter_mismatch, .st.ocr_failed, .st.awaiting_manual { background:#ffa00033; }
+  .between { justify-content:space-between; }
+  .between h2 { margin:0; }
+  .seg { display:inline-flex; border:1px solid var(--divider-color); border-radius:8px; overflow:hidden; }
+  .seg button { border-radius:0; background:transparent; color:var(--primary-text-color); }
+  .seg button.on { background:var(--primary-color); color:var(--text-primary-color, #fff); }
+  .digits { display:flex; gap:6px; flex-wrap:wrap; margin:8px 0; }
+  .digits span { display:flex; flex-direction:column; align-items:center; min-width:34px; padding:4px; border-radius:6px; background:#43a04722; font-size:12px; }
+  .digits span b { font-size:18px; }
+  .digits span.missing { background:#ffa00033; }
   .radio { display:flex; align-items:center; gap:6px; padding:6px 10px; border-radius:8px; border:2px solid var(--c); }
   .canvas-wrap { width:100%; overflow:auto; margin:8px 0; }
   canvas { max-width:100%; touch-action:none; cursor:crosshair; border-radius:8px; display:block; }

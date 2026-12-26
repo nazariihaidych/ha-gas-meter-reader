@@ -1,14 +1,28 @@
 {
   "domain": "gas_meter_reader",
   "name": "Gas Meter Reader",
-  "after_dependencies": ["ai_task", "notify"],
-  "codeowners": ["@nazariihaidych"],
+  "after_dependencies": [
+    "ai_task",
+    "notify"
+  ],
+  "codeowners": [
+    "@nazariihaidych"
+  ],
   "config_flow": true,
-  "dependencies": ["http", "media_source", "panel_custom", "persistent_notification", "websocket_api"],
+  "dependencies": [
+    "http",
+    "media_source",
+    "panel_custom",
+    "persistent_notification",
+    "websocket_api"
+  ],
   "documentation": "https://github.com/nazariihaidych/ha-gas-meter-reader",
   "integration_type": "device",
   "iot_class": "calculated",
   "issue_tracker": "https://github.com/nazariihaidych/ha-gas-meter-reader/issues",
-  "requirements": ["Pillow>=10.0.0"],
-  "version": "0.1.0"
+  "requirements": [
+    "numpy>=1.26.0",
+    "Pillow>=10.0.0"
+  ],
+  "version": "0.2.0"
 }
