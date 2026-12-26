@@ -4,6 +4,8 @@ Turns photos of a mechanical gas meter into a Home Assistant gas sensor that wor
 
 You take a photo of the meter, or just type the digits. The integration files the photo away, reads the counter **on your own Home Assistant** and updates `sensor.<profile>_gas_reading` (m³, `total_increasing`). It also reminds you when it is time for the next reading.
 
+Full documentation: **[docs/](docs/README.md)**: installation, configuration, calibration, the reading engines, corrections and the Energy dashboard, automations, privacy, troubleshooting, and how the code works.
+
 ## Features
 
 - **Photo or digits.** On the *Gas meter* sidebar page, choose 📷 *Photo* (opens the camera on a phone) or ⌨️ *Type digits* (no photo, optional date and time).
