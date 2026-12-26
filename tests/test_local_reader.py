@@ -196,3 +196,15 @@ def test_learn_reports_conflict(tmp_path: Path) -> None:
     # Confirmed value contradicts what is clearly on the photo.
     assert reader.learn(meter_photo("01234567", dx=5), 9876.543, 5, 3) == 0
     assert reader.last_learn == "conflict"
+
+
+@pytest.mark.parametrize("scale", [0.45, 0.6, 1.5])
+def test_reads_much_closer_or_further(tmp_path: Path, scale: float) -> None:
+    """Photos taken from a very different distance than the calibration photo."""
+    reader = LocalReader(tmp_path)
+    reader.set_reference(meter_photo("01234567"), CAL, "SN48217735")
+    reader.learn(meter_photo("01234567"), 1234.567, 5, 3)
+    reader.learn(meter_photo("89012345", dx=10), 89012.345, 5, 3)
+    res = reader.read(meter_photo("56789012", scale=scale), 5, 3, "SN48217735")
+    assert res.alignment_score >= 0.8, res
+    assert res.raw == "56789012", res

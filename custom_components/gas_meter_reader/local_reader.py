@@ -32,8 +32,12 @@ from .photo import level, rotate, valid_region
 
 WORK_SIDE = 1600  # longer side of the working image, px
 COARSE = 4  # downscale factor of the first alignment pass
-ANGLES = (-6.0, -3.0, 0.0, 3.0, 6.0)
-SCALES = tuple(float(s) for s in np.geomspace(0.75, 1.33, 9))
+ANGLES = (-4.0, 0.0, 4.0)
+# Size of the counter relative to the calibration photo: from about three
+# times further away to 2.6 times closer, in steps of about 12%.
+SCALES = tuple(float(s) for s in np.geomspace(0.33, 2.6, 19))
+# Coarse hits at clearly different scales that are checked at full resolution.
+CANDIDATES = 3
 # Context kept around the counter for alignment, as part of its width and height.
 # Small, because a meter that fills the photo leaves little room around the counter.
 ANCHOR_MARGIN_X = 0.12
@@ -53,7 +57,7 @@ LOOKS_LIKE_OTHER = 0.9
 # as a typo: a new digit must never be blocked from being learned.
 LOOKS_IDENTICAL = 0.97
 DIGIT_W, DIGIT_H = 28, 44
-SLACK = 1  # px of shift tolerance when matching a digit
+SLACK = 2  # px of shift tolerance when matching a digit (28x44 digit)
 # Only the middle band of a drum is compared: the edges show parts of the next
 # digits, which made 6 and 0 (or 5 and 6) look alike on real meters.
 BAND_TOP, BAND_BOTTOM, BAND_INSET = 0.15, 0.85, 0.08
@@ -481,7 +485,14 @@ class LocalReader:
     # -------------------------------------------------------------- alignment
 
     def align(self, image: Image.Image) -> Alignment | None:
-        """Find the reference counter in a photo."""
+        """Find the reference counter in a photo.
+
+        1. Coarse search over the whole photo at every angle and scale.
+        2. The best few hits at clearly different scales are refined, each in a
+           window around its own position: a small template can match random
+           texture by chance, so the coarse winner is not trusted on its own.
+        3. Each is matched at full resolution; the best full-resolution score wins.
+        """
         ref = self.reference
         if ref is None:
             return None
@@ -489,58 +500,98 @@ class LocalReader:
         fill = int(np.asarray(work_img).mean())
         tpl = ref.template
         th, tw = tpl.shape
+        # Room for a counter near the edge of the photo, or for a close-up where
+        # the calibration area runs off the photo: grows with the largest scale.
+        grow = max(1.0, SCALES[-1] / 2)
         work_img = ImageOps.expand(
             work_img,
-            border=(round(tw * EDGE_PAD), round(th * EDGE_PAD)),
+            border=(round(tw * EDGE_PAD * grow), round(th * EDGE_PAD * grow)),
             fill=fill,
         )
-        best: tuple[float, float, float, int, int, Image.Image] | None = None
+        rotated_cache: dict[float, tuple[Image.Image, np.ndarray]] = {}
 
-        def search(angles: tuple[float, ...], scales: tuple[float, ...]) -> None:
-            nonlocal best
-            for angle in angles:
-                rotated = (
+        def rotated(angle: float) -> tuple[Image.Image, np.ndarray]:
+            key = round(angle, 3)
+            if key not in rotated_cache:
+                img = (
                     work_img
-                    if angle == 0
+                    if key == 0
                     else work_img.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=fill)
                 )
-                small = Searchable(
-                    np.asarray(
-                        rotated.resize(
-                            (rotated.width // COARSE, rotated.height // COARSE),
-                            Image.Resampling.BOX,
-                        ),
-                        dtype=np.float32,
-                    )
+                small = np.asarray(
+                    img.resize((img.width // COARSE, img.height // COARSE), Image.Resampling.BOX),
+                    dtype=np.float32,
                 )
+                rotated_cache[key] = (img, small)
+            return rotated_cache[key]
+
+        def coarse_tpl(scale: float) -> np.ndarray:
+            return _resize(tpl, round(tw * scale / COARSE), round(th * scale / COARSE))
+
+        # 1. Coarse search: the best position for every angle and scale.
+        hits: list[tuple[float, float, float, int, int]] = []
+        for angle in ANGLES:
+            small = Searchable(rotated(angle)[1])
+            for scale in SCALES:
+                scores = ncc(small, coarse_tpl(scale))
+                if scores is None:
+                    continue
+                y, x = np.unravel_index(int(scores.argmax()), scores.shape)
+                hits.append((float(scores[y, x]), angle, scale, int(x), int(y)))
+        if not hits:
+            return None
+        hits.sort(reverse=True)
+        candidates: list[tuple[float, float, float, int, int]] = []
+        for hit in hits:
+            if all(abs(np.log(hit[2] / c[2])) > np.log(1.25) for c in candidates):
+                candidates.append(hit)
+            if len(candidates) == CANDIDATES:
+                break
+
+        def refine_coarse(hit: tuple[float, float, float, int, int], angles, scales):
+            """Best hit near the given one, searching a window of the coarse image."""
+            best = hit
+            _, a0, s0, x0, y0 = hit
+            for angle in angles:
+                small = rotated(angle)[1]
                 for scale in scales:
-                    t = _resize(tpl, round(tw * scale / COARSE), round(th * scale / COARSE))
-                    scores = ncc(small, t)
+                    t = coarse_tpl(scale)
+                    m = max(6, int(0.15 * t.shape[1])) + int(abs(angle - a0) * 4)
+                    wx, wy = max(0, x0 - m), max(0, y0 - m)
+                    window = small[wy : wy + t.shape[0] + 2 * m, wx : wx + t.shape[1] + 2 * m]
+                    scores = ncc(window, t)
                     if scores is None:
                         continue
                     y, x = np.unravel_index(int(scores.argmax()), scores.shape)
-                    score = float(scores[y, x])
-                    if best is None or score > best[0]:
-                        best = (score, angle, scale, int(x), int(y), rotated)
+                    if float(scores[y, x]) > best[0]:
+                        best = (float(scores[y, x]), angle, scale, int(wx + x), int(wy + y))
+            return best
 
-        search(ANGLES, SCALES)
-        if best is None:
-            return None
-        # Second, finer pass around the best angle and scale.
-        a0, s0 = best[1], best[2]
-        search((a0 - 1.5, a0 - 0.75, a0 + 0.75, a0 + 1.5), (s0 * 0.97, s0, s0 * 1.03))
-        _, angle, scale, cx, cy, rotated = best
-        # Refine at full resolution around the coarse hit.
-        full = np.asarray(rotated, dtype=np.float32)
-        t = _resize(tpl, round(tw * scale), round(th * scale))
-        margin = COARSE * 3
-        x0, y0 = max(0, cx * COARSE - margin), max(0, cy * COARSE - margin)
-        window = full[y0 : y0 + t.shape[0] + 2 * margin, x0 : x0 + t.shape[1] + 2 * margin]
-        scores = ncc(window, t)
-        if scores is None:
-            return None
-        y, x = np.unravel_index(int(scores.argmax()), scores.shape)
-        return Alignment(full, angle, scale, float(x0 + x), float(y0 + y), float(scores[y, x]))
+        best: Alignment | None = None
+        for hit in candidates:
+            a0, s0 = hit[1], hit[2]
+            hit = refine_coarse(
+                hit, (a0 - 2.0, a0, a0 + 2.0), (s0 * 0.94, s0 * 0.97, s0, s0 * 1.03, s0 * 1.06)
+            )
+            a0, s0 = hit[1], hit[2]
+            hit = refine_coarse(
+                hit, (a0 - 1.0, a0 - 0.5, a0, a0 + 0.5, a0 + 1.0), (s0 * 0.985, s0, s0 * 1.015)
+            )
+            _, angle, scale, cx, cy = hit
+            # 3. Full resolution around the coarse hit.
+            full = np.asarray(rotated(angle)[0], dtype=np.float32)
+            t = _resize(tpl, round(tw * scale), round(th * scale))
+            margin = COARSE * 3
+            x0, y0 = max(0, cx * COARSE - margin), max(0, cy * COARSE - margin)
+            window = full[y0 : y0 + t.shape[0] + 2 * margin, x0 : x0 + t.shape[1] + 2 * margin]
+            scores = ncc(window, t)
+            if scores is None:
+                continue
+            y, x = np.unravel_index(int(scores.argmax()), scores.shape)
+            found = Alignment(full, angle, scale, float(x0 + x), float(y0 + y), float(scores[y, x]))
+            if best is None or found.score > best.score:
+                best = found
+        return best
 
     # ---------------------------------------------------------------- reading
 

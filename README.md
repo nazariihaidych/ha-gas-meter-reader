@@ -21,12 +21,21 @@ You take a photo of the meter, or just type the digits. The integration files th
 - **Calibration.** Draw boxes over the counter digits and the serial number, set the rotation and the digit counts, and test on the last photo. Only the close-ups go to the model, which makes reading more accurate.
 - **Inbox folder.** Photos dropped into `<photo folder>/<house id>/inbox` are read automatically. You can drop them with *Media → My media → Upload*, Samba, Syncthing, a Telegram automation and so on.
 
+## Using the panel
+
+The **Gas meter** item in the sidebar works on a phone (Home Assistant app) and on a desktop:
+
+- **Meter**: the last reading, readings waiting for you, and *Add a reading* (take a photo, choose one from the gallery, or type the digits). A *Getting started* card lists what is left to set up.
+- **History**: every reading with its photo; tap a photo to enlarge it.
+- **Calibrate** (administrators): straighten the photo, mark the counter and the meter id, save and test.
+- **Help**: the full instructions inside the app.
+
 ## How the built-in reader works
 
-1. **Calibrate once.** After the first photo, open *Calibrate*. Leave out a fine test wheel (often the last red wheel with a reflector) that is not a digit drum: on a Mesura AG4, for example, set 5 whole-number digits and 2 red digits. Draw a box around all counter drums, including the red ones, and a box around the serial number. Then set the number of whole-number and red digits. The dividers drawn on the box must fall between the drums. The photo you calibrate on becomes the **reference**.
+1. **Calibrate once.** After the first photo, open *Calibrate*. Leave out a fine test wheel (often the last red wheel with a reflector) that is not a digit drum: on a Mesura AG4, for example, set 5 whole-number digits and 2 red digits. Set the number of black (whole-number) and red digits, then draw a box around all counter drums, including the red ones, and a box around the serial number. Yellow lines divide the reading box into one cell per drum; the enlarged strip under the photo shows whether each digit sits in the middle of its cell. On a phone, draw roughly and fine-tune with the move and width buttons; the photo zooms to the counter once a box is drawn. The photo you calibrate on becomes the **reference**.
    The photo is **straightened automatically** the first time you open *Calibrate*, so the counter runs level and each drum fits its cell. Fine-tune it with the *Tilt* slider (±15°), or press *Straighten automatically* after drawing a rough reading box: it then looks only at the counter. Boxes you already drew follow the meter when the tilt changes.
    When you save, the reader checks that the digits sit in the middle of their cells. If a divider cuts through a digit, or the number of whole or red digits is wrong, *Calibrate* says so. If confirmed photos later keep contradicting what it learned (two in a row), you get a notification and a "Check the calibration" card; saving a corrected calibration clears it and learns again from your confirmed photos.
-2. **Alignment.** Each new photo is lined up with the reference, which handles small differences in position, distance and tilt (about ±6°). Shoot from roughly the same spot each time.
+2. **Alignment.** Each new photo is lined up with the reference. It handles differences in position, tilt (about ±6°) and distance: from about three times further away to 2.6 times closer than the calibration photo. On real photos of a Mesura AG4 taken from 0.6× to 1.4× of the calibration distance, every reading was correct once the reader had learned the digits. The digits must stay sharp, so don't shoot from too far away.
 3. **Learning.** It does not ship a pretrained model. It learns what each digit looks like **on your meter** from the readings you confirm or correct. Until it has seen all ten digits (usually 3–6 photos), every reading is a suggestion you confirm with one tap. After that, clear readings are accepted on their own.
 4. **Turning drums.** A drum between two numbers is resolved from the drum to its right. Anything unclear is held for review with the best guess filled in.
 5. **Meter check.** The serial-number area is compared with that of the current meter. If it looks different, you are asked whether the meter was replaced, and you type the new id once.
