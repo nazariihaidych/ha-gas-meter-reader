@@ -50,7 +50,6 @@ STORE_VERSION: Final = 1
 # Confirmed photos in a row the built-in reader could not learn from before it
 # warns that the calibration boxes probably do not fit the drums.
 FIT_CONFLICTS_TO_WARN: Final = 2
-MAX_RECORDS: Final = 2000
 
 PANEL_URL: Final = "gas-meter-reader"
 PANEL_TITLE: Final = "Gas meter"

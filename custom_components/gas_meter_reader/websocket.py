@@ -55,6 +55,8 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_learning,
         ws_level,
         ws_set_storage,
+        ws_delete,
+        ws_usage,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -74,7 +76,8 @@ def ws_profiles(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
     {
         vol.Required("type"): f"{DOMAIN}/history",
         vol.Required("entry_id"): str,
-        vol.Optional("limit", default=100): vol.All(int, vol.Range(min=1, max=2000)),
+        vol.Optional("limit", default=100): vol.All(int, vol.Range(min=1, max=1000)),
+        vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0)),
     }
 )
 @callback
@@ -85,7 +88,7 @@ def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnection, 
     except HomeAssistantError as err:
         _error(connection, msg["id"], err)
         return
-    connection.send_result(msg["id"], profile.history(msg["limit"]))
+    connection.send_result(msg["id"], profile.history(msg["limit"], msg["offset"]))
 
 
 @websocket_api.websocket_command(
@@ -320,6 +323,41 @@ async def ws_set_storage(hass: HomeAssistant, connection: websocket_api.ActiveCo
     try:
         profile = get_profile(hass, msg["entry_id"])
         result = await profile.async_set_storage_dir(msg["folder"])
+    except HomeAssistantError as err:
+        _error(connection, msg["id"], err)
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/delete",
+        vol.Required("entry_id"): str,
+        vol.Required("record_id"): str,
+        vol.Optional("delete_photo", default=True): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_delete(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Delete a reading, and its photo unless delete_photo is false."""
+    try:
+        profile = get_profile(hass, msg["entry_id"])
+        result = await profile.async_delete_record(msg["record_id"], msg["delete_photo"])
+    except HomeAssistantError as err:
+        _error(connection, msg["id"], err)
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/usage", vol.Required("entry_id"): str}
+)
+@websocket_api.async_response
+async def ws_usage(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Number of readings and photos, and the space they take."""
+    try:
+        result = await get_profile(hass, msg["entry_id"]).async_usage()
     except HomeAssistantError as err:
         _error(connection, msg["id"], err)
         return

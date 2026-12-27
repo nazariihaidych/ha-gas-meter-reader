@@ -20,7 +20,7 @@ The integration doesn't phone home, doesn't collect usage data and has no accoun
 | Photos | `<photo folder>/<house id>/YYYY/YYYY-MM/YYYY-MM-DD/YYYY-MM-DD_HH-MM-SS_<meter id>.jpg` | The photo folder defaults to `<media>/gas_meter_reader` and can be changed, e.g. to a NAS ([Photo folder](configuration.md#photo-folder)). Re-encoded as JPEG, at most 3000 px on the long side. Kept until you delete them, also after removing the integration. |
 | Inbox | `<photo folder>/<house id>/inbox/` | Emptied as photos are read. |
 | AI close-ups | `<photo folder>/.work/<entry id>/` | Temporary, deleted after each reading. |
-| Readings, calibration, meter history, pending Energy fixes | `<config>/.storage/gas_meter_reader.<entry id>` | JSON. Up to 2000 readings per profile; the oldest are dropped beyond that. |
+| Readings, calibration, meter history, pending Energy fixes | `<config>/.storage/gas_meter_reader.<entry id>` | JSON. No limit: nothing is ever deleted automatically. About 1–2 KB per reading. |
 | Learned digits and reference | `<config>/.storage/gas_meter_reader/<entry id>/reference.npz`, `digits.npz` | Small grey crops of the counter and the serial number area. Deleted when the integration entry is removed. |
 
 Everything is included in Home Assistant backups (the media folder only if your
@@ -29,6 +29,16 @@ backup includes media).
 A reading record keeps: id, value, photo time, upload time, how it arrived and
 the original file name, meter id, the id read from the photo, the photo's path, status and reasons, whether it was typed by hand,
 and what the engine read (digits and scores).
+
+## How much space it takes
+
+History shows the number of readings and photos, how much space the photos take
+and the size of the reading data. A stored photo is typically 0.5–2 MB; one photo
+a week is about 50–100 MB a year. Above 2 GB of photos or 5000 readings, History
+suggests deleting readings you don't need or moving the photos to a NAS.
+
+Nothing is deleted automatically. Administrators delete a reading with
+**🗑 Delete** in History, with or without its photo file.
 
 ## Who can do what
 
@@ -39,7 +49,9 @@ them. Only **administrators** can:
 - calibrate and straighten;
 - change the meter id (in the panel, including when confirming a photo of a
   different meter, and in the options);
-- forget or relearn the learned digits.
+- forget or relearn the learned digits;
+- delete readings and photos;
+- change the photo folder.
 
 Uploaded photos are limited to 15 MB and JPEG, PNG or WebP. The `process_photo`
 action only reads files inside a media folder or `allowlist_external_dirs`.

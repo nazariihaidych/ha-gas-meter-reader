@@ -17,6 +17,7 @@ Full documentation: **[docs/](docs/README.md)**: installation, configuration, ca
   `/media/gas_meter_reader/<house id>/2026/2026-12/2026-12-26/2026-12-26_19-04-11_<meter id>.jpg`.
   The time comes from the photo's EXIF data when present, and the meter id is the one read from the photo.
 - **Profiles.** Each profile is one house gas id (your gas account number) with its current meter id. Several houses mean several profiles.
+- **Deleting readings.** History is paged and shows how much space the photos take; nothing is deleted automatically. Administrators delete a reading, with or without its photo, and the sensor and Energy statistics follow.
 - **Correcting a saved reading.** *✎ Correct* in History (or *Wrong? Correct it* under the last reading) changes or rejects a reading that was already saved. The built-in reader learns the corrected drums and forgets what it wrongly learned from that photo, and the Energy statistics are corrected for the time the wrong value was shown (once that hour's statistics are stored, within about two hours).
 - **Meter replacement.** When a photo shows a different meter (a different id with AI Task; a serial-number area that no longer matches with the built-in reader), the reading waits for you to confirm the new meter (or switches automatically, if you turn that on). You can also change the meter id in the options, the panel or a service. The history of meters is kept.
 - **Sanity checks.** A reading lower than the last one, or a jump above *Most gas expected per day*, is held for review instead of going into your statistics.
@@ -117,7 +118,7 @@ automation:
 ## Notes
 
 - Home Assistant records a sensor state at the moment it changes. A photo with an older EXIF time updates the sensor *now*. The photo's own time is kept in the sensor attributes and in the photo name.
-- The reading history is kept in `.storage/gas_meter_reader.<entry id>`. The photos stay in the photo folder.
+- The reading history is kept in `.storage/gas_meter_reader.<entry id>`, with no limit. The photos stay in the photo folder.
 
 ## Development
 

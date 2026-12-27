@@ -8,6 +8,7 @@ import contextlib
 import copy
 from datetime import datetime, timedelta
 from functools import partial
+import json
 import logging
 from pathlib import Path
 import shutil
@@ -63,7 +64,6 @@ from .const import (
     ENGINE_MANUAL,
     INBOX_DIR,
     INBOX_SCAN_INTERVAL_SECONDS,
-    MAX_RECORDS,
     MODEL_DIR,
     PANEL_URL,
     PENDING_STATUSES,
@@ -134,6 +134,35 @@ def storage_dir_error(hass: HomeAssistant, folder: str, engine: str) -> str | No
     if any(_inside(resolved, d) for d in hass.config.allowlist_external_dirs):
         return None
     return "storage_not_allowed"
+
+
+def _delete_photo(path: Path, root: Path) -> bool:
+    """Delete a photo and the day/month/year folders it leaves empty."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    folder = path.parent
+    root = root.resolve()
+    while folder.resolve() != root and folder.resolve().is_relative_to(root):
+        try:
+            folder.rmdir()  # only when empty
+        except OSError:
+            break
+        folder = folder.parent
+    return True
+
+
+def _folder_usage(folder: Path) -> tuple[int, int]:
+    """(photos, bytes) below folder, not counting the inbox."""
+    count = size = 0
+    if folder.is_dir():
+        for path in folder.rglob("*"):
+            if path.is_file() and INBOX_DIR not in path.relative_to(folder).parts[:1]:
+                if path.suffix.lower() in ALLOWED_EXTENSIONS:
+                    count += 1
+                size += path.stat().st_size
+    return count, size
 
 
 def nested_house_folders(old_root: Path, new_root: Path, house: str) -> bool:
@@ -399,8 +428,6 @@ class GasMeterProfile:
         self._unsubs = []
 
     async def _async_save(self) -> None:
-        if len(self.records) > MAX_RECORDS:
-            del self.records[: len(self.records) - MAX_RECORDS]
         await self._store.async_save(self.data)
 
     @callback
@@ -483,6 +510,7 @@ class GasMeterProfile:
             },
             "ai_task_entity": self.option(CONF_AI_TASK_ENTITY, None),
             "storage_dir": str(self.house_root),
+            "readings": len(self.records),
             "storage_root": str(self.storage_root),
             "storage_custom": bool(self.option(CONF_STORAGE_DIR, "")),
             "media_dirs": dict(self.hass.config.media_dirs or {}),
@@ -500,9 +528,10 @@ class GasMeterProfile:
             },
         }
 
-    def history(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Newest records first."""
-        return sorted(self.records, key=lambda r: r["taken_at"], reverse=True)[:limit]
+    def history(self, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+        """Newest records first; one page of them."""
+        ordered = sorted(self.records, key=lambda r: r["taken_at"], reverse=True)
+        return ordered[offset : offset + limit]
 
     # --------------------------------------------------------------- processing
 
@@ -867,6 +896,43 @@ class GasMeterProfile:
         self._async_updated()
         self._async_after_record(rec)
         return {**rec, "energy_fix": energy_fix}
+
+    async def async_delete_record(self, record_id: str, delete_photo: bool = True) -> dict[str, Any]:
+        """Remove a reading from History, and its photo file unless told not to.
+
+        A saved reading is first taken out of the sensor like a rejection: the
+        sensor goes back to the reading before it and the Energy statistics are
+        corrected. What the built-in reader learned from the photo is kept.
+        """
+        energy_fix: str | None = None
+        async with self._lock:
+            rec = self.record(record_id)
+            if rec["status"] == STATUS_OK and rec.get("value") is not None:
+                saved_at = rec.get("resolved_at") or rec.get("uploaded_at") or rec["taken_at"]
+                right = self._value_before(rec)
+                if right is not None and abs(right - rec["value"]) > 1e-9:
+                    energy_fix = self._queue_energy_fix(rec["value"], right, saved_at)
+            path = self.abs_path(rec) if delete_photo else None
+            self.records.remove(rec)
+            await self._async_save()
+        photo_deleted = False
+        if path is not None:
+            photo_deleted = await self.hass.async_add_executor_job(
+                _delete_photo, path, self.storage_root
+            )
+        self._async_updated()
+        return {"deleted": record_id, "photo_deleted": photo_deleted, "energy_fix": energy_fix}
+
+    async def async_usage(self) -> dict[str, Any]:
+        """How many readings and photos there are and how much space they take."""
+        photos, size = await self.hass.async_add_executor_job(_folder_usage, self.house_root)
+        return {
+            "readings": len(self.records),
+            "photos": photos,
+            "photo_bytes": size,
+            "data_bytes": len(json.dumps(self.data, default=str)),
+            "storage_dir": str(self.house_root),
+        }
 
     def _corrected_drums(self, rec: dict[str, Any], value: float) -> list[int]:
         """Drums where a person's value differs from what the reader read.

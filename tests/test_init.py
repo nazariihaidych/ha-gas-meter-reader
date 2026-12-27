@@ -812,3 +812,77 @@ async def test_photo_folder_rules(hass: HomeAssistant, media_dir: Path, tmp_path
     await hass.async_block_till_done()
     profile = result["result"].runtime_data
     assert profile.inbox == share / "gas" / "H-9" / "inbox" and profile.inbox.is_dir()
+
+
+async def test_delete_reading(
+    hass: HomeAssistant, media_dir: Path, hass_client, hass_ws_client, hass_admin_user
+) -> None:
+    entry = await _setup(hass, ai=False)
+    profile = entry.runtime_data
+    client = await hass_client()
+    ws = await hass_ws_client(hass)
+    first = await profile.async_add_manual_reading(100.0, dt_util.parse_datetime("2026-12-01T10:00:00+00:00"))
+    photo = await _upload(client, entry.entry_id, _jpeg("2026:12:20 10:00:00"))
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/resolve", "entry_id": entry.entry_id,
+                        "record_id": photo["id"], "value": "105"})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.home_gas_reading").state == "105.0"
+    file = profile.abs_path(profile.record(photo["id"]))
+    assert file.is_file()
+
+    await ws.send_json({"id": 2, "type": f"{DOMAIN}/usage", "entry_id": entry.entry_id})
+    usage = (await ws.receive_json())["result"]
+    assert usage["readings"] == 2 and usage["photos"] == 1 and usage["photo_bytes"] > 0
+
+    # Deleting the saved photo reading: gone with its file and empty day folders.
+    await ws.send_json({"id": 3, "type": f"{DOMAIN}/delete", "entry_id": entry.entry_id,
+                        "record_id": photo["id"]})
+    msg = await ws.receive_json()
+    assert msg["success"], msg
+    assert msg["result"]["photo_deleted"] is True
+    assert msg["result"]["energy_fix"] == "unavailable"  # no recorder in this test
+    assert not file.exists() and not file.parent.exists()
+    assert (media_dir / "gas_meter_reader" / "H-1" / "inbox").is_dir()  # the rest stays
+    assert [r["id"] for r in profile.records] == [first["id"]]
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.home_gas_reading").state == "100.0"
+
+    # Keeping the photo file.
+    again = await _upload(client, entry.entry_id, _jpeg("2026:12:21 10:00:00"))
+    kept = profile.abs_path(again)
+    await ws.send_json({"id": 4, "type": f"{DOMAIN}/delete", "entry_id": entry.entry_id,
+                        "record_id": again["id"], "delete_photo": False})
+    msg = await ws.receive_json()
+    assert msg["success"] and msg["result"]["photo_deleted"] is False and kept.is_file()
+
+    # Only administrators.
+    hass_admin_user.groups = []
+    await ws.send_json({"id": 5, "type": f"{DOMAIN}/delete", "entry_id": entry.entry_id,
+                        "record_id": first["id"]})
+    msg = await ws.receive_json()
+    assert not msg["success"] and msg["error"]["code"] == "unauthorized"
+    assert len(profile.records) == 1
+
+
+async def test_history_is_never_trimmed(hass: HomeAssistant, media_dir: Path) -> None:
+    entry = await _setup(hass, ai=False)
+    profile = entry.runtime_data
+    template = await profile.async_add_manual_reading(1.0)
+    profile.records.extend({**template, "id": f"r{i}"} for i in range(2500))
+    await profile.async_add_manual_reading(2.0)
+    assert len(profile.records) == 2502
+
+
+async def test_history_pages(hass: HomeAssistant, media_dir: Path, hass_ws_client) -> None:
+    entry = await _setup(hass, ai=False)
+    profile = entry.runtime_data
+    start = dt_util.parse_datetime("2026-01-01T10:00:00+00:00")
+    for day in range(30):
+        await profile.async_add_manual_reading(float(day), start + timedelta(days=day))
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/history", "entry_id": entry.entry_id,
+                        "limit": 25, "offset": 25})
+    page = (await ws.receive_json())["result"]
+    assert [r["value"] for r in page] == [4.0, 3.0, 2.0, 1.0, 0.0]
+    assert profile.summary()["readings"] == 30

@@ -14,6 +14,7 @@ const STATUS_LABELS = {
   awaiting_manual: "Type the reading",
   rejected: "Rejected",
 };
+const PAGE_SIZE = 25; // readings per History page
 const ENGINE_LABELS = { local: "Built-in, private", ai_task: "AI Task", manual: "Typed by hand" };
 
 const esc = (v) =>
@@ -63,6 +64,9 @@ class GasMeterReaderPanel extends HTMLElement {
     this._drafts = {}; // values typed into pending readings survive re-renders
     this._lightbox = null;
     this._editing = null; // id of a saved reading being corrected
+    this._deleting = null; // id of a reading asking "delete?"
+    this._page = 0; // History page, 0 = newest
+    this._usage = null; // readings, photos and space, for the History tab
     this._narrow = false;
   }
 
@@ -125,7 +129,10 @@ class GasMeterReaderPanel extends HTMLElement {
       const p = this.profile;
       this._entryId = p?.entry_id || null;
       if (p) {
-        this._history = await this._ws("history", { entry_id: p.entry_id, limit: 50 });
+        const pages = Math.max(1, Math.ceil((p.readings || 0) / PAGE_SIZE));
+        if (this._page >= pages) this._page = pages - 1;
+        this._history = await this._ws("history", { entry_id: p.entry_id, limit: PAGE_SIZE, offset: this._page * PAGE_SIZE });
+        if (this._tab === "history") this._usage = await this._ws("usage", { entry_id: p.entry_id }).catch(() => null);
         if (!this._cal || this._cal.entry_id !== p.entry_id) {
           this._cal = { entry_id: p.entry_id, ...structuredClone(p.calibration) };
           this._calImage = null;
@@ -808,6 +815,7 @@ class GasMeterReaderPanel extends HTMLElement {
 
   _renderHistory(p) {
     if (!this._history.length) return `<div class="card">No readings yet.</div>`;
+    const busy = this._busy ? "disabled" : "";
     const rows = this._history
       .map(
         (r) => `
@@ -820,12 +828,57 @@ class GasMeterReaderPanel extends HTMLElement {
           <div class="hist-side">
             <span class="chip ${r.status === "ok" ? "ok" : r.status === "rejected" ? "" : "warn"}">${esc(STATUS_LABELS[r.status] || r.status)}</span>
             ${r.status === "ok" && this._editing !== r.id ? `<button class="flat small-btn" data-act="edit" data-record="${esc(r.id)}">✎ Correct</button>` : ""}
+            ${this.isAdmin && this._deleting !== r.id ? `<button class="flat small-btn danger" data-act="ask-delete" data-record="${esc(r.id)}" aria-label="Delete">🗑 Delete</button>` : ""}
           </div>
         </div>
-        ${this._editing === r.id ? this._editor(r, p, this._busy ? "disabled" : "") : ""}`
+        ${this._editing === r.id ? this._editor(r, p, busy) : ""}
+        ${this._deleting === r.id ? `
+          <div class="editor">
+            <p><b>Delete this reading from History?</b>${r.status === "ok" ? " The sensor goes back to the reading before it, and the Energy statistics are corrected." : ""} This can't be undone.</p>
+            ${r.path ? `<label class="check"><input type="checkbox" id="delete-photo" checked> Also delete the photo file</label>` : ""}
+            ${r.status === "ok" && r.path ? `<p class="sub">If the reader read it wrongly, correct it first so the reader unlearns the mistake, then delete it.</p>` : ""}
+            <div class="actions">
+              <button class="danger-fill" data-act="delete" data-record="${esc(r.id)}" ${busy}>Delete</button>
+              <button class="flat" data-act="cancel-delete" ${busy}>Cancel</button>
+            </div>
+          </div>` : ""}`
       )
       .join("");
-    return `<div class="card"><h2>Readings</h2>${rows}</div>`;
+    const pager = this._pager(p, busy);
+    return `<div class="card"><h2>Readings</h2>${this._usageNote()}${pager}${rows}${pager}</div>`;
+  }
+
+  // ‹ 1 … 4 5 6 … 20 ›, sized for a phone.
+  _pager(p, busy) {
+    const pages = Math.ceil((p.readings || 0) / PAGE_SIZE);
+    if (pages <= 1) return "";
+    const cur = this._page;
+    const show = [...new Set([0, cur - 1, cur, cur + 1, pages - 1])].filter((i) => i >= 0 && i < pages).sort((a, b) => a - b);
+    const items = [];
+    show.forEach((i, k) => {
+      if (k && i - show[k - 1] > 1) items.push(`<span class="gap">…</span>`);
+      items.push(`<button class="${i === cur ? "primary" : "flat"}" data-page="${i}" ${i === cur ? 'aria-current="page"' : ""} ${busy}>${i + 1}</button>`);
+    });
+    return `<nav class="pager" aria-label="Pages">
+      <button class="flat" data-page="${cur - 1}" aria-label="Newer" ${cur === 0 ? "disabled" : busy}>‹</button>
+      ${items.join("")}
+      <button class="flat" data-page="${cur + 1}" aria-label="Older" ${cur >= pages - 1 ? "disabled" : busy}>›</button>
+    </nav>`;
+  }
+
+  async _loadUsage() {
+    this._usage = await this._ws("usage", { entry_id: this.profile.entry_id }).catch(() => null);
+    if (this._tab === "history") this._render();
+  }
+
+  // How much is kept, with a hint when it gets large.
+  _usageNote() {
+    const u = this._usage;
+    if (!u) return "";
+    const mb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(0.1, b / 1e6).toFixed(1)} MB`);
+    const big = u.photo_bytes > 2e9 || u.readings > 5000;
+    return `<p class="sub">${u.readings} reading${u.readings === 1 ? "" : "s"} · ${u.photos} photo${u.photos === 1 ? "" : "s"}, ${mb(u.photo_bytes)} in ${esc(u.storage_dir)} · history data ${mb(u.data_bytes)}</p>
+      ${big ? `<p class="usage-warn">That's a lot. Nothing is deleted automatically: delete readings you don't need${this.isAdmin ? ", or move the photos to a NAS under Meter · Photos · Reminders" : ""}.</p>` : ""}`;
   }
 
   _renderCalibration(p, busy) {
@@ -972,6 +1025,13 @@ class GasMeterReaderPanel extends HTMLElement {
           <li>the meter id on the photo is different (a replaced meter?).</li>
         </ul>
         <p><b>Confirm</b> saves it (correct the number first if needed), <b>Read again</b> reads the photo once more, <b>Reject</b> discards it. Confirmed readings teach the built-in reader.</p>`)}
+      ${s("Deleting readings", `
+        <p>Nothing is deleted automatically. History shows how many readings and photos there are and how much space they take.</p>
+        <ul>
+          <li>Administrators press <b>🗑 Delete</b> on a reading. It asks first; untick <b>Also delete the photo file</b> to keep the photo.</li>
+          <li>Deleting a saved reading takes it out of the sensor and the Energy dashboard, like rejecting it.</li>
+          <li>If it was a misread, correct it first so the reader unlearns the mistake, then delete it. <b>Reject</b> instead keeps it in History, marked Rejected.</li>
+        </ul>`)}
       ${s("Where photos are kept", `
         <p>Photos are filed as <i>photo folder / house id / YYYY / YYYY-MM / YYYY-MM-DD</i>, named with the time and meter id. The photo folder is <b>/media/gas_meter_reader</b> unless you change it.</p>
         <ul>
@@ -1029,7 +1089,15 @@ class GasMeterReaderPanel extends HTMLElement {
         this._tab = b.dataset.tab;
         this._drawArmed = false;
         this._render();
+        if (this._tab === "history" && this.profile) this._loadUsage();
         root.querySelector(".content")?.scrollTo?.(0, 0);
+      })
+    );
+    root.querySelectorAll("[data-page]").forEach((b) =>
+      b.addEventListener("click", () => {
+        this._page = Number(b.dataset.page);
+        this._editing = this._deleting = null;
+        this._run(async () => {}).then(() => root.querySelector(".content")?.scrollTo?.(0, 0));
       })
     );
     root.querySelectorAll("[data-mode]").forEach((b) =>
@@ -1098,6 +1166,22 @@ class GasMeterReaderPanel extends HTMLElement {
               const r = await this._ws("set_storage", { entry_id: this.profile.entry_id, folder });
               for (const k of ["storage-base", "storage-sub", "storage-other"]) delete this._drafts[k];
               this._message = { text: `Photos are now kept in ${r.storage_dir}.` + (r.moved ? ` ${r.moved} file(s) moved.` : "") + (r.left ? ` ${r.left} file(s) could not be moved: a file with the same name was already there.` : "") };
+            });
+          }
+          case "ask-delete":
+            this._deleting = id;
+            this._editing = null;
+            return this._render();
+          case "cancel-delete":
+            this._deleting = null;
+            return this._render();
+          case "delete": {
+            const deletePhoto = root.querySelector("#delete-photo")?.checked ?? true;
+            return this._run(async () => {
+              const r = await this._ws("delete", { entry_id: this.profile.entry_id, record_id: id, delete_photo: deletePhoto });
+              this._deleting = null;
+              const energy = r.energy_fix === "scheduled" ? " The Energy dashboard will be corrected within about two hours." : r.energy_fix === "unavailable" ? " The Energy statistics can't be corrected: the recorder isn't running." : "";
+              this._message = { text: `Reading deleted${r.photo_deleted ? " with its photo" : ""}.${energy}` };
             });
           }
           case "edit":
@@ -1219,6 +1303,12 @@ const STYLE = `
   button.primary { font-weight:500; }
   button.flat { background:transparent; color:var(--primary-color); border:1px solid var(--divider-color); }
   button.danger { color:var(--error-color, #db4437); }
+  .pager { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:4px; margin:8px 0; }
+  .pager button { min-width:38px; padding:0 6px; }
+  .pager button[aria-label] { font-size:22px; line-height:1; }
+  .pager .gap { padding:0 2px; color:var(--secondary-text-color); }
+  button.danger-fill { background:var(--error-color, #db4437); border-color:var(--error-color, #db4437); color:#fff; }
+  .usage-warn { padding:10px 12px; border-radius:8px; background:#ffa00026; border-left:4px solid var(--warning-color, #ffa000); }
   button.wide { width:100%; margin-top:8px; }
   button[disabled] { opacity:.5; cursor:default; }
   .msg { display:flex; align-items:center; gap:8px; padding:8px 8px 8px 16px; border-radius:8px; margin-bottom:16px; background:var(--success-color, #43a047); color:#fff; line-height:1.4; }

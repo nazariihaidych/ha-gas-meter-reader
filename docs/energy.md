@@ -37,8 +37,8 @@ state changes:
 In the example: −2 m³ from 09:10 and +2 m³ from 11:45. The 09:00 bar becomes
 3 m³, the 11:00 bar becomes 0, and the total doesn't change.
 
-**Rejecting** a saved reading works the same way, with the previous saved reading
-(by photo time) as the right value.
+**Rejecting** or **deleting** a saved reading works the same way, with the
+previous saved reading (by photo time) as the right value.
 
 Pending fixes are stored with the profile, so a restart doesn't lose them. They
 are checked every 10 minutes. The panel tells you when a fix is scheduled.

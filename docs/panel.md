@@ -55,9 +55,11 @@ What you type in a card is kept while you switch tabs.
 
 ## History and corrections
 
-History lists every reading: the photo thumbnail (tap it to see it large), the
-value, when the photo was taken, the meter id and the status. Readings typed
-without a photo show a keyboard icon and *typed*.
+History lists every reading, newest first, 25 per page: the photo thumbnail (tap
+it to see it large), the value, when the photo was taken, the meter id and the
+status. Readings typed without a photo show a keyboard icon and *typed*. The
+page buttons are at the top and the bottom of the list. Above them, a line shows
+how many readings and photos there are and how much space they take.
 
 A saved reading that turns out wrong can be fixed:
 
@@ -68,6 +70,19 @@ A saved reading that turns out wrong can be fixed:
 
 What a correction does to the reader and the Energy dashboard is explained in
 [Corrections and the Energy dashboard](energy.md).
+
+### Deleting a reading
+
+Administrators see **🗑 Delete** on every reading. It asks first, with **Also
+delete the photo file** ticked. Deleting removes the reading from History for
+good; folders left empty are removed too. A deleted *saved* reading is taken out
+of the sensor like a rejected one: the sensor goes back to the reading before it,
+and the Energy statistics are corrected.
+
+What the built-in reader learned from the photo is kept. If the reading was a
+misread, **Correct** it first (so the reader unlearns the mistake), then delete it.
+To keep a record of a wrong photo instead, **Reject** it: it stays in History,
+marked *Rejected*.
 
 ## Getting started checklist
 

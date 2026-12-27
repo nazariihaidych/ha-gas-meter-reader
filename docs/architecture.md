@@ -100,7 +100,7 @@ All commands are `gas_meter_reader/<name>` and take `entry_id` (except `profiles
 | Command | Admin | Fields | Does |
 |---|---|---|---|
 | `profiles` | | | Summary of every profile: settings, last reading, pending records, calibration, learning state, reminder. |
-| `history` | | `limit` (1–2000, default 100) | Records, newest first. |
+| `history` | | `limit` (1–1000, default 100), `offset` | One page of records, newest first. The total is `readings` in `profiles`. |
 | `manual_reading` | | `value`, `taken_at?` | Adds a typed reading. |
 | `resolve` | for meter changes | `record_id`, `value?`, `reject?`, `accept_meter_id?`, `new_meter_id?`, `same_model?` | Confirm, correct or reject. Returns the record plus `energy_fix`. |
 | `reprocess` | | `record_id`, `commit?` | Reads a stored photo again; with `commit` the record is updated. |
@@ -109,6 +109,8 @@ All commands are `gas_meter_reader/<name>` and take `entry_id` (except `profiles
 | `save_calibration` | ✓ | `record_id?`, `calibration` | Saves rotation, tilt, regions and digit counts; sets the reference. |
 | `level` | ✓ | `record_id?`, `rotation`, `from_tilt?`, `to_tilt?`, `regions?` | Straightens automatically or by hand, and maps drawn boxes to the new tilt. |
 | `learning` | ✓ | `action`: `relearn`, `forget`, `keep_calibration` | Manages the learned digits. |
+| `delete` | ✓ | `record_id`, `delete_photo?` (default true) | Removes a record (and its photo); a saved one is taken out of the sensor with an Energy fix. Returns `photo_deleted`, `energy_fix`. |
+| `usage` | | | `readings`, `photos`, `photo_bytes`, `data_bytes`, `storage_dir`. |
 | `set_storage` | ✓ | `folder` | Changes the photo folder and moves this house's photos there. Returns `moved`, `left`, `storage_dir`. |
 
 ## HTTP endpoints
