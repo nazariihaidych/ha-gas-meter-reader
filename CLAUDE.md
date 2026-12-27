@@ -57,4 +57,12 @@ CI (`.github/workflows/validate.yml`) runs HACS validation, hassfest and pytest.
 ## Git
 
 - Commits use the repository's local git identity; don't change it.
-- Push, tag and publish releases only when asked.
+- **Every requested feature or fix gets its own branch**, created from an up-to-date
+  `main`: `feature/<short-name>` or `fix/<short-name>`. Commit the work there,
+  never directly on `main`.
+- When the work is done and the tests, ruff and `node --check` pass:
+  1. bump `version` in `manifest.json` on the branch (new feature: minor,
+     `0.6.0` → `0.7.0`; fix only: patch, `0.6.0` → `0.6.1`);
+  2. merge the branch into `main` (`git merge --no-ff`), then delete the branch;
+  3. tag the merge commit on `main` with the new version (`git tag -a vX.Y.Z`).
+- Push `main` and the tag, and publish the GitHub release, only when asked.
