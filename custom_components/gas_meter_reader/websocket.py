@@ -54,6 +54,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_send_reminder,
         ws_learning,
         ws_level,
+        ws_set_storage,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -299,6 +300,26 @@ async def ws_level(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
             msg.get("to_tilt"),
             msg["regions"],
         )
+    except HomeAssistantError as err:
+        _error(connection, msg["id"], err)
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/set_storage",
+        vol.Required("entry_id"): str,
+        vol.Required("folder"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_set_storage(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Change the photo folder; existing photos are moved to it."""
+    try:
+        profile = get_profile(hass, msg["entry_id"])
+        result = await profile.async_set_storage_dir(msg["folder"])
     except HomeAssistantError as err:
         _error(connection, msg["id"], err)
         return

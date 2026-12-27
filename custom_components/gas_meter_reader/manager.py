@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import contextlib
 import copy
 from datetime import datetime, timedelta
 from functools import partial
@@ -83,6 +84,11 @@ from .local_reader import LocalReader, digit_labels
 from .ocr import Attachment, OcrResult, async_read_with_ai_task, judge_reading
 
 _LOGGER = logging.getLogger(__name__)
+_STORAGE_ERRORS = {
+    "storage_not_absolute": "Enter the full path of the folder, starting with /",
+    "not_in_media_dir": "The AI Task can only read photos inside a media folder",
+    "storage_not_allowed": "Use a media folder, or a folder in allowlist_external_dirs",
+}
 # Drums a single correction may teach the built-in reader (see _corrected_drums).
 MAX_CORRECTED_DRUMS = 3
 
@@ -97,6 +103,64 @@ def default_storage_dir(hass: HomeAssistant) -> str:
     media_dirs = hass.config.media_dirs or {"local": hass.config.path("media")}
     base = media_dirs.get("local") or next(iter(media_dirs.values()))
     return str(Path(base) / STORAGE_SUBDIR)
+
+
+def _inside(path: Path, folder: str | Path) -> bool:
+    try:
+        path.relative_to(Path(folder).resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def storage_dir_error(hass: HomeAssistant, folder: str, engine: str) -> str | None:
+    """Why a photo folder can't be used (a translation key), or None.
+
+    A media folder (which includes network storage added for media) works for
+    every engine and shows the photos in Media. A folder in
+    allowlist_external_dirs works too, but not for the AI Task, which only sees
+    media folders.
+    """
+    if not folder:
+        return None
+    path = Path(folder)
+    if not path.is_absolute():
+        return "storage_not_absolute"
+    resolved = path.resolve()
+    if any(_inside(resolved, m) for m in (hass.config.media_dirs or {}).values()):
+        return None
+    if engine == ENGINE_AI_TASK:
+        return "not_in_media_dir"
+    if any(_inside(resolved, d) for d in hass.config.allowlist_external_dirs):
+        return None
+    return "storage_not_allowed"
+
+
+def nested_house_folders(old_root: Path, new_root: Path, house: str) -> bool:
+    """Whether one house folder would be inside the other (photos can't move then)."""
+    old, new = (old_root / house).resolve(), (new_root / house).resolve()
+    return old != new and (new.is_relative_to(old) or old.is_relative_to(new))
+
+
+def _move_tree(old: Path, new: Path) -> tuple[int, int]:
+    """Move every file below old to the same place below new; (moved, left)."""
+    moved = left = 0
+    if not old.is_dir():
+        return 0, 0
+    for src in sorted(p for p in old.rglob("*") if p.is_file()):
+        dst = new / src.relative_to(old)
+        if dst.exists():
+            left += 1  # never overwrite; the record still points at the old name
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        moved += 1
+    for folder in sorted((p for p in old.rglob("*") if p.is_dir()), reverse=True):
+        with contextlib.suppress(OSError):
+            folder.rmdir()  # only empty ones
+    with contextlib.suppress(OSError):
+        old.rmdir()
+    return moved, left
 
 
 def media_source_id(hass: HomeAssistant, path: Path) -> str | None:
@@ -212,6 +276,8 @@ class GasMeterProfile:
             # Energy statistics to correct after a saved reading changed (energy.py).
             "energy_fixes": list(stored.get("energy_fixes") or []),
             "learn_conflicts": int(stored.get("learn_conflicts") or 0),
+            # The photo folder the photos are in; when the option changes they are moved.
+            "storage_root": stored.get("storage_root"),
             "fit_warning": bool(stored.get("fit_warning")),
         }
         if not self.data["meters"] and self.meter_id:
@@ -219,6 +285,11 @@ class GasMeterProfile:
                 {"meter_id": self.meter_id, "since": dt_util.now().isoformat()}
             )
             await self._async_save()
+        if not self.data["storage_root"]:
+            self.data["storage_root"] = str(self.storage_root)
+        elif self.data["storage_root"] != str(self.storage_root):
+            # Changed while Home Assistant was stopped (e.g. a restored backup).
+            await self._async_follow_storage_root()
         await self.hass.async_add_executor_job(self._make_folders)
         self._start_timers()
 
@@ -257,7 +328,8 @@ class GasMeterProfile:
         )
 
     async def async_options_updated(self) -> None:
-        """Options changed: record a meter replacement and restart timers."""
+        """Options changed: record a meter replacement, move photos, restart timers."""
+        await self._async_follow_storage_root()
         meters = self.data["meters"]
         if self.meter_id and (not meters or meters[-1]["meter_id"] != self.meter_id):
             meters.append({"meter_id": self.meter_id, "since": dt_util.now().isoformat()})
@@ -265,6 +337,59 @@ class GasMeterProfile:
         await self.hass.async_add_executor_job(self._make_folders)
         self._start_timers()
         self._async_updated()
+
+    async def _async_follow_storage_root(self) -> dict[str, int] | None:
+        """Move this house's photos when the photo folder option changed."""
+        return await self._async_move_photos(str(self.storage_root))
+
+    async def _async_move_photos(self, new: str) -> dict[str, int] | None:
+        """Move this house's photos to the photo folder new; None if already there."""
+        async with self._lock:
+            old = self.data.get("storage_root")
+            if old == new:
+                return None
+            self.data["storage_root"] = new
+            result = None
+            if old:
+                old_house = Path(old) / ph.safe_component(self.house_id)
+                moved, left = await self.hass.async_add_executor_job(
+                    _move_tree, old_house, Path(new) / ph.safe_component(self.house_id)
+                )
+                result = {"moved": moved, "left": left}
+                _LOGGER.info("Photos of %s moved from %s to %s: %s", self.name, old, new, result)
+            await self._async_save()
+        if result and result["left"]:
+            await self.async_notify(
+                "storage",
+                "Gas meter: some photos were not moved",
+                f"{self.name}: {result['left']} file(s) were left in {old} because a file"
+                f" with the same name already exists in {new}.",
+            )
+        return result
+
+    async def async_set_storage_dir(self, folder: str) -> dict[str, Any]:
+        """Change the photo folder from the panel; the photos are moved along."""
+        folder = str(Path(folder.strip())) if folder.strip() else ""
+        error = await self.hass.async_add_executor_job(
+            storage_dir_error, self.hass, folder, self.engine
+        )
+        if error:
+            raise HomeAssistantError(_STORAGE_ERRORS[error])
+        if folder == str(default_storage_dir(self.hass)):
+            folder = ""  # follow the default
+        new_root = Path(folder or default_storage_dir(self.hass))
+        if await self.hass.async_add_executor_job(
+            nested_house_folders, self.storage_root, new_root, self.house_root.name
+        ):
+            raise HomeAssistantError("Choose a folder that is not inside the current photo folder")
+        # Move first: the options listener then finds the photos already there.
+        result = await self._async_move_photos(str(new_root)) or {"moved": 0, "left": 0}
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, CONF_STORAGE_DIR: folder}
+        )
+        await self.hass.async_add_executor_job(self._make_folders)
+        self._async_updated()
+        return {**result, "storage_dir": str(self.house_root)}
 
     @callback
     def async_unload(self) -> None:
@@ -358,6 +483,9 @@ class GasMeterProfile:
             },
             "ai_task_entity": self.option(CONF_AI_TASK_ENTITY, None),
             "storage_dir": str(self.house_root),
+            "storage_root": str(self.storage_root),
+            "storage_custom": bool(self.option(CONF_STORAGE_DIR, "")),
+            "media_dirs": dict(self.hass.config.media_dirs or {}),
             "inbox": str(self.inbox),
             "last_reading": last,
             "last_photo": self.last_photo,

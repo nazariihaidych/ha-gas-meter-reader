@@ -29,6 +29,7 @@ To install by hand instead, copy `custom_components/gas_meter_reader` into the
 | Meter id | The serial number printed on the meter, e.g. `M12345678`. Letters and digits only; spaces and dashes are dropped. |
 | How photos are read | **Built-in** (recommended), **AI Task** or **Manual**. See [Reading engines](engines.md). |
 | AI Task entity | Only for the AI engine. |
+| Photo folder | Where photos are kept. The default is fine; see [Photo folder](configuration.md#photo-folder) for a NAS or another place. |
 
 Each profile becomes a device with its own sensors, and the **Gas meter** panel
 appears in the sidebar.

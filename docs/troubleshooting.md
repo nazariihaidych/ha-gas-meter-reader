@@ -31,7 +31,7 @@ box so every yellow divider sits between two drums and save.
 
 **A reading is held as "lower than the previous one", but it's right.**
 Either the previous reading was wrong (correct it in History), or the meter was
-replaced (use **Meter replaced?**).
+replaced (use **Change meter** on the Meter tab).
 
 **A reading is held for "more gas per day than the limit".**
 Raise *Most gas expected per day* in the options if your use really is that high,

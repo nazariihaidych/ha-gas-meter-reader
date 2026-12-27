@@ -81,7 +81,8 @@ Profile data is one `Store` per entry, `gas_meter_reader.<entry id>`:
   "last_reminder": "…",
   "recalibrate_required": false,
   "learn_conflicts": 0, "fit_warning": false,
-  "energy_fixes": []
+  "energy_fixes": [],
+  "storage_root": "/media/gas_meter_reader"   // where the photos are; differs from the option → move
 }
 ```
 
@@ -108,6 +109,7 @@ All commands are `gas_meter_reader/<name>` and take `entry_id` (except `profiles
 | `save_calibration` | ✓ | `record_id?`, `calibration` | Saves rotation, tilt, regions and digit counts; sets the reference. |
 | `level` | ✓ | `record_id?`, `rotation`, `from_tilt?`, `to_tilt?`, `regions?` | Straightens automatically or by hand, and maps drawn boxes to the new tilt. |
 | `learning` | ✓ | `action`: `relearn`, `forget`, `keep_calibration` | Manages the learned digits. |
+| `set_storage` | ✓ | `folder` | Changes the photo folder and moves this house's photos there. Returns `moved`, `left`, `storage_dir`. |
 
 ## HTTP endpoints
 

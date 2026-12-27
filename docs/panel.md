@@ -75,11 +75,12 @@ Until the profile is fully set up, the Meter tab shows a checklist: take a first
 photo, calibrate, confirm readings until every digit 0–9 has been seen. Each step
 links to the place where it's done. It disappears once everything is done.
 
-## Meter replaced? · Reminders
+## Meter · Photos · Reminders
 
-At the bottom of the Meter tab:
+At the bottom of the Meter tab (administrators):
 
 - **Change meter**: enter the new serial number and choose *Same model* or
   *Different model* (administrators only). See [Configuration](configuration.md#meter-replacement).
 - **Send a test reminder**: sends the reminder now, to check the notify services.
-- The date of the next reminder.
+- **Photo folder**: where photos are kept; choose a media folder and a subfolder
+  and press **Move photos here**. See [Configuration](configuration.md#photo-folder).

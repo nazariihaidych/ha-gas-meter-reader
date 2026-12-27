@@ -22,6 +22,7 @@ Full documentation: **[docs/](docs/README.md)**: installation, configuration, ca
 - **Sanity checks.** A reading lower than the last one, or a jump above *Most gas expected per day*, is held for review instead of going into your statistics.
 - **Reminders** when the last photo is older than N days, at a set time, repeated every N days until you upload. They go to Home Assistant notifications and/or any `notify.*` services, for example the mobile app. Tapping the notification opens the panel.
 - **Calibration.** Draw boxes over the counter digits and the serial number, set the rotation and the digit counts, and test on the last photo. Only the close-ups go to the model, which makes reading more accurate.
+- **Choose where photos go.** Pick any media folder, including a NAS added under *Settings → System → Storage → Network storage*, from the panel or when creating the profile. Existing photos move along.
 - **Inbox folder.** Photos dropped into `<photo folder>/<house id>/inbox` are read automatically. You can drop them with *Media → My media → Upload*, Samba, Syncthing, a Telegram automation and so on.
 
 ## Using the panel
@@ -45,7 +46,7 @@ The **Gas meter** item in the sidebar works on a phone (Home Assistant app) and 
 
 ### When the meter is replaced
 
-Record the new meter: either confirm a photo flagged as a different meter (*New meter, same model* or *New meter, different model*), or use *Meter replaced?* on the page or the `set_meter_id` service (`same_model`).
+Record the new meter: either confirm a photo flagged as a different meter (*New meter, same model* or *New meter, different model*), or use *Meter · Photos · Reminders → Change meter* on the page or the `set_meter_id` service (`same_model`).
 
 - **Same model, same place.** Nothing to do. The first photo of the new meter that lines up clearly with the calibration takes it over, and the learned digits are kept. If you have no photo yet, *Same model, same place: keep calibration* on the banner does it.
 - **Different model.** The learned digits are dropped and a banner asks you to recalibrate. Take a photo of the new meter, press *Recalibrate on the latest photo*, draw the regions and save. It then re-learns from the new meter's confirmed photos only; old-meter photos are never used.
@@ -72,7 +73,7 @@ Requires Home Assistant 2025.8 or newer.
 | Installed meter id | — | Change it when the meter is replaced. |
 | How photos are read | Built-in | Built-in / AI Task / Manual |
 | AI Task entity | — | Only for the AI Task engine. |
-| Photo folder | `<media>/gas_meter_reader` | Must be inside a media folder so that the AI Task can read the photos. Changing it does not move old photos. |
+| Photo folder | `<media>/gas_meter_reader` | A media folder (a NAS added as network storage for Media works), or a folder in `allowlist_external_dirs` except with the AI Task. Changing it, here or on the panel, moves the existing photos. |
 | Use the time stored in the photo | on | Falls back to upload time if the EXIF time is missing or implausible. |
 | Switch to a new meter id automatically | off | |
 | Most gas expected per day | 50 m³/day | Bigger jumps go to review. |

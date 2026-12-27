@@ -13,7 +13,7 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlow,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
@@ -45,24 +45,13 @@ from .const import (
     ENGINE_LOCAL,
     ENGINES,
 )
-from .manager import default_storage_dir
+from .manager import default_storage_dir, nested_house_folders, storage_dir_error
 from .photo import normalize_meter_id, safe_component
 
 _ENGINE_SELECTOR = selector.SelectSelector(
     selector.SelectSelectorConfig(options=ENGINES, translation_key=CONF_ENGINE)
 )
 _AI_TASK_SELECTOR = selector.EntitySelector(selector.EntitySelectorConfig(domain="ai_task"))
-
-
-def _in_media_dir(hass: HomeAssistant, folder: str) -> bool:
-    target = Path(folder).resolve()
-    for media in (hass.config.media_dirs or {}).values():
-        try:
-            target.relative_to(Path(media).resolve())
-        except ValueError:
-            continue
-        return True
-    return False
 
 
 class GasMeterConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -76,6 +65,13 @@ class GasMeterConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             house_id = str(user_input[CONF_HOUSE_ID]).strip()
             meter_id = normalize_meter_id(user_input[CONF_METER_ID])
+            storage_dir = str(user_input.get(CONF_STORAGE_DIR) or "").strip()
+            storage_error = await self.hass.async_add_executor_job(
+                storage_dir_error,
+                self.hass,
+                storage_dir,
+                user_input.get(CONF_ENGINE, ENGINE_LOCAL),
+            )
             if not safe_component(house_id, ""):
                 errors[CONF_HOUSE_ID] = "invalid_house_id"
             elif not meter_id:
@@ -85,6 +81,8 @@ class GasMeterConfigFlow(ConfigFlow, domain=DOMAIN):
                 and not user_input.get(CONF_AI_TASK_ENTITY)
             ):
                 errors[CONF_AI_TASK_ENTITY] = "ai_task_required"
+            elif storage_error:
+                errors[CONF_STORAGE_DIR] = storage_error
             else:
                 await self.async_set_unique_id(house_id)
                 self._abort_if_unique_id_configured()
@@ -95,6 +93,8 @@ class GasMeterConfigFlow(ConfigFlow, domain=DOMAIN):
                 }
                 if user_input.get(CONF_AI_TASK_ENTITY):
                     options[CONF_AI_TASK_ENTITY] = user_input[CONF_AI_TASK_ENTITY]
+                if storage_dir and storage_dir != default_storage_dir(self.hass):
+                    options[CONF_STORAGE_DIR] = storage_dir
                 return self.async_create_entry(
                     title=name,
                     data={CONF_HOUSE_ID: house_id, CONF_PROFILE_NAME: name, CONF_METER_ID: meter_id},
@@ -108,11 +108,13 @@ class GasMeterConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_METER_ID): selector.TextSelector(),
                 vol.Required(CONF_ENGINE, default=ENGINE_LOCAL): _ENGINE_SELECTOR,
                 vol.Optional(CONF_AI_TASK_ENTITY): _AI_TASK_SELECTOR,
+                vol.Optional(CONF_STORAGE_DIR): selector.TextSelector(),
             }
         )
+        suggested = user_input or {CONF_STORAGE_DIR: default_storage_dir(self.hass)}
         return self.async_show_form(
             step_id="user",
-            data_schema=self.add_suggested_values_to_schema(schema, user_input or {}),
+            data_schema=self.add_suggested_values_to_schema(schema, suggested),
             errors=errors,
         )
 
@@ -133,6 +135,21 @@ class GasMeterOptionsFlow(OptionsFlow):
         if user_input is not None:
             meter_id = normalize_meter_id(user_input.get(CONF_METER_ID))
             storage_dir = str(user_input.get(CONF_STORAGE_DIR) or "").strip()
+            engine = (
+                user_input.get(CONF_ENGINE)
+                or current.get(CONF_ENGINE)
+                or (ENGINE_AI_TASK if user_input.get(CONF_AI_TASK_ENTITY) else ENGINE_LOCAL)
+            )
+            storage_error = await self.hass.async_add_executor_job(
+                storage_dir_error, self.hass, storage_dir, engine
+            )
+            if not storage_error and await self.hass.async_add_executor_job(
+                nested_house_folders,
+                Path(current.get(CONF_STORAGE_DIR) or default_storage_dir(self.hass)),
+                Path(storage_dir or default_storage_dir(self.hass)),
+                safe_component(self.config_entry.data[CONF_HOUSE_ID]),
+            ):
+                storage_error = "storage_nested"
             if not meter_id:
                 errors[CONF_METER_ID] = "invalid_meter_id"
             elif (
@@ -140,9 +157,11 @@ class GasMeterOptionsFlow(OptionsFlow):
                 and not user_input.get(CONF_AI_TASK_ENTITY)
             ):
                 errors[CONF_AI_TASK_ENTITY] = "ai_task_required"
-            elif storage_dir and not _in_media_dir(self.hass, storage_dir):
-                errors[CONF_STORAGE_DIR] = "not_in_media_dir"
+            elif storage_error:
+                errors[CONF_STORAGE_DIR] = storage_error
             else:
+                if storage_dir == default_storage_dir(self.hass):
+                    storage_dir = ""  # follow the default
                 options = {**user_input, CONF_METER_ID: meter_id, CONF_STORAGE_DIR: storage_dir}
                 # Cleared optional fields are left out of user_input.
                 options.setdefault(CONF_AI_TASK_ENTITY, None)

@@ -262,6 +262,12 @@ async def test_calibration_and_options(hass: HomeAssistant, media_dir: Path, has
         result["flow_id"],
         {CONF_METER_ID: "m-300", "storage_dir": "/somewhere/else"},
     )
+    assert result["errors"] == {"storage_dir": "storage_not_allowed"}
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_METER_ID: "m-300", "engine": "ai_task", CONF_AI_TASK_ENTITY: "ai_task.test",
+         "storage_dir": "/somewhere/else"},
+    )
     assert result["errors"] == {"storage_dir": "not_in_media_dir"}
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {CONF_METER_ID: "m-300", "storage_dir": ""}
@@ -724,3 +730,85 @@ async def test_reject_saved_reading_and_corrected_drums(
     result = await profile.async_resolve(second["id"], reject=True)
     assert result["energy_fix"] == "unavailable"
     assert profile.last_accepted["value"] == 100.0
+
+
+async def test_photo_folder_moves_photos(
+    hass: HomeAssistant, media_dir: Path, tmp_path: Path, hass_client, hass_ws_client, hass_admin_user
+) -> None:
+    """Changing the photo folder moves the house's photos; History keeps working."""
+    nas = tmp_path / "nas"
+    nas.mkdir()
+    hass.config.media_dirs = {"local": str(media_dir), "nas": str(nas)}
+    entry = await _setup(hass, ai=False)
+    profile = entry.runtime_data
+    client = await hass_client()
+    rec = await _upload(client, entry.entry_id, _jpeg("2026:12:20 10:00:00"))
+    old_file = profile.abs_path(rec)
+    assert old_file.is_file() and old_file.is_relative_to(media_dir)
+
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/set_storage", "entry_id": entry.entry_id,
+                        "folder": f"{nas}/gas"})
+    msg = await ws.receive_json()
+    assert msg["success"], msg
+    assert msg["result"]["moved"] == 1 and msg["result"]["left"] == 0
+    new_file = profile.abs_path(profile.record(rec["id"]))
+    assert new_file == nas / "gas" / rec["path"] and new_file.is_file()
+    assert not old_file.exists()
+    assert not (media_dir / "gas_meter_reader" / "H-1").exists()  # emptied folders removed
+    assert (nas / "gas" / "H-1" / "inbox").is_dir()
+    resp = await client.get(f"/api/{DOMAIN}/photo/{entry.entry_id}/{rec['id']}")
+    assert resp.status == 200
+
+    # From the options, back to the default: the photos come along again.
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_METER_ID: "M100", "storage_dir": ""}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert profile.abs_path(profile.record(rec["id"])) == old_file and old_file.is_file()
+    assert profile.data["storage_root"] == str(media_dir / "gas_meter_reader")
+
+    # Inside the current house folder: refused, nothing moves.
+    await ws.send_json({"id": 2, "type": f"{DOMAIN}/set_storage", "entry_id": entry.entry_id,
+                        "folder": f"{media_dir}/gas_meter_reader/H-1/sub"})
+    msg = await ws.receive_json()
+    assert not msg["success"] and "inside" in msg["error"]["message"]
+
+    # Only administrators.
+    hass_admin_user.groups = []
+    await ws.send_json({"id": 3, "type": f"{DOMAIN}/set_storage", "entry_id": entry.entry_id,
+                        "folder": f"{nas}/gas"})
+    msg = await ws.receive_json()
+    assert not msg["success"] and msg["error"]["code"] == "unauthorized"
+    assert old_file.is_file()
+
+
+async def test_photo_folder_rules(hass: HomeAssistant, media_dir: Path, tmp_path: Path) -> None:
+    from custom_components.gas_meter_reader.manager import storage_dir_error
+
+    share = tmp_path / "share"
+    share.mkdir()
+    hass.config.allowlist_external_dirs = {str(media_dir), str(share)}
+    assert storage_dir_error(hass, f"{media_dir}/x", "ai_task") is None
+    assert storage_dir_error(hass, f"{share}/gas", "local") is None
+    assert storage_dir_error(hass, f"{share}/gas", "ai_task") == "not_in_media_dir"
+    assert storage_dir_error(hass, "/etc/gas", "local") == "storage_not_allowed"
+    assert storage_dir_error(hass, "media/gas", "local") == "storage_not_absolute"
+    assert storage_dir_error(hass, "", "ai_task") is None  # the default
+
+    # Chosen when the profile is created.
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    data = {CONF_HOUSE_ID: "H-9", CONF_METER_ID: "M9", "engine": "local"}
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {**data, "storage_dir": "/etc/gas"}
+    )
+    assert result["errors"] == {"storage_dir": "storage_not_allowed"}
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {**data, "storage_dir": f"{share}/gas"}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    profile = result["result"].runtime_data
+    assert profile.inbox == share / "gas" / "H-9" / "inbox" and profile.inbox.is_dir()

@@ -9,18 +9,23 @@
           "house_id": "House gas id (personal account number)",
           "meter_id": "Meter id (serial number)",
           "engine": "How photos are read",
-          "ai_task_entity": "AI Task entity (only for the AI engine)"
+          "ai_task_entity": "AI Task entity (only for the AI engine)",
+          "storage_dir": "Photo folder"
         },
         "data_description": {
           "engine": "Built-in reads on this Home Assistant and learns your meter's digits from the readings you confirm; photos never leave it. AI Task sends photos to the AI integration you choose. Manual: you type every reading.",
-          "ai_task_entity": "Needed only when photos are read with AI Task."
+          "ai_task_entity": "Needed only when photos are read with AI Task.",
+          "storage_dir": "A media folder (network storage added for Media works too), so the photos show in Media. A folder listed in allowlist_external_dirs also works, except with the AI Task. Photos are kept in a folder per house id, then YYYY/YYYY-MM/YYYY-MM-DD. Changing it moves the existing photos."
         }
       }
     },
     "error": {
       "invalid_house_id": "Enter the house gas id.",
       "invalid_meter_id": "Enter the meter id: letters and digits.",
-      "ai_task_required": "Choose an AI Task entity, or another way to read photos."
+      "ai_task_required": "Choose an AI Task entity, or another way to read photos.",
+      "storage_not_absolute": "Enter the full path of the folder, starting with /.",
+      "storage_not_allowed": "Use a media folder, or a folder listed in allowlist_external_dirs.",
+      "not_in_media_dir": "The AI Task can only read photos inside a Home Assistant media folder."
     },
     "abort": {
       "already_configured": "A profile for this house gas id already exists."
@@ -47,7 +52,7 @@
         },
         "data_description": {
           "meter_id": "Change it when the meter is replaced; the old id stays in the history.",
-          "storage_dir": "Must be inside a media folder so the AI Task can see the photos. Photos are kept in a folder per house id, then YYYY/YYYY-MM/YYYY-MM-DD.",
+          "storage_dir": "A media folder (network storage added for Media works too), so the photos show in Media. A folder listed in allowlist_external_dirs also works, except with the AI Task. Photos are kept in a folder per house id, then YYYY/YYYY-MM/YYYY-MM-DD. Changing it moves the existing photos.",
           "auto_switch_meter": "Off: a different id on a photo waits for your confirmation.",
           "max_daily_consumption": "A larger jump between two photos is held for review.",
           "engine": "Built-in reads on this Home Assistant and learns your meter's digits from the readings you confirm; photos never leave it. AI Task sends photos to the AI integration you choose. Manual: you type every reading."
@@ -56,8 +61,11 @@
     },
     "error": {
       "invalid_meter_id": "Enter the meter id: letters and digits.",
-      "not_in_media_dir": "This folder is not inside a Home Assistant media folder.",
-      "ai_task_required": "Choose an AI Task entity, or another way to read photos."
+      "not_in_media_dir": "The AI Task can only read photos inside a Home Assistant media folder.",
+      "ai_task_required": "Choose an AI Task entity, or another way to read photos.",
+      "storage_not_absolute": "Enter the full path of the folder, starting with /.",
+      "storage_not_allowed": "Use a media folder, or a folder listed in allowlist_external_dirs.",
+      "storage_nested": "Choose a folder that is not inside the current photo folder, or the other way round."
     }
   },
   "entity": {

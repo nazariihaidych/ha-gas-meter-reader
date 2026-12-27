@@ -17,7 +17,7 @@ The integration doesn't phone home, doesn't collect usage data and has no accoun
 
 | What | Where | Notes |
 |---|---|---|
-| Photos | `<photo folder>/<house id>/YYYY/YYYY-MM/YYYY-MM-DD/YYYY-MM-DD_HH-MM-SS_<meter id>.jpg` | The photo folder defaults to `<media>/gas_meter_reader`. Re-encoded as JPEG, at most 3000 px on the long side. Kept until you delete them, also after removing the integration. |
+| Photos | `<photo folder>/<house id>/YYYY/YYYY-MM/YYYY-MM-DD/YYYY-MM-DD_HH-MM-SS_<meter id>.jpg` | The photo folder defaults to `<media>/gas_meter_reader` and can be changed, e.g. to a NAS ([Photo folder](configuration.md#photo-folder)). Re-encoded as JPEG, at most 3000 px on the long side. Kept until you delete them, also after removing the integration. |
 | Inbox | `<photo folder>/<house id>/inbox/` | Emptied as photos are read. |
 | AI close-ups | `<photo folder>/.work/<entry id>/` | Temporary, deleted after each reading. |
 | Readings, calibration, meter history, pending Energy fixes | `<config>/.storage/gas_meter_reader.<entry id>` | JSON. Up to 2000 readings per profile; the oldest are dropped beyond that. |

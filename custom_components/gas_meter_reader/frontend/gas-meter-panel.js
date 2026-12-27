@@ -714,7 +714,7 @@ class GasMeterReaderPanel extends HTMLElement {
 
       ${this.isAdmin ? `
       <details class="card more">
-        <summary><h2>Meter replaced? · Reminders</h2></summary>
+        <summary><h2>Meter · Photos · Reminders</h2></summary>
         <p class="sub">Enter the new meter's id. Earlier readings stay with the old meter. If the new meter looks different, untick “Same model”: the built-in reader then forgets the learned digits and you calibrate again.</p>
         <label class="field">New meter id<input id="meterid" autocomplete="off"></label>
         <label class="check"><input type="checkbox" id="samemodel" checked> Same model as before</label>
@@ -723,8 +723,33 @@ class GasMeterReaderPanel extends HTMLElement {
           <button class="flat" data-act="remind" ${busy}>Send a test reminder</button>
         </div>
         <p class="sub">Reminders and other settings: Settings → Devices &amp; services → Gas Meter Reader → Configure.</p>
-        <p class="sub">Photos are saved in ${esc(p.storage_dir)}/YYYY/YYYY-MM/YYYY-MM-DD. Photos dropped in ${esc(p.inbox)} are read automatically.</p>
+        <h3>Photo folder</h3>
+        <p class="sub">Photos are saved in <b>${esc(p.storage_dir)}</b>/YYYY/YYYY-MM/YYYY-MM-DD. Photos dropped in ${esc(p.inbox)} are read automatically.</p>
+        ${this._storageForm(p, busy)}
       </details>` : ""}`;
+  }
+
+  // Where photos are kept: a media folder (picked) plus a subfolder, or any path.
+  _storageForm(p, busy) {
+    const media = Object.entries(p.media_dirs || {});
+    const root = p.storage_root || "";
+    const base = media.map(([, dir]) => dir).filter((dir) => root === dir || root.startsWith(dir.replace(/\/$/, "") + "/")).sort((a, b) => b.length - a.length)[0];
+    const sub = this._drafts["storage-sub"] ?? (base !== undefined ? root.slice(base.length).replace(/^\//, "") : "");
+    const chosen = this._drafts["storage-base"] ?? (base !== undefined ? base : "other");
+    const other = this._drafts["storage-other"] ?? (base === undefined ? root : "");
+    return `
+      <label class="field">Media folder
+        <select id="storage-base">
+          ${media.map(([key, dir]) => `<option value="${esc(dir)}" ${chosen === dir ? "selected" : ""}>${esc(key)}: ${esc(dir)}</option>`).join("")}
+          <option value="other" ${chosen === "other" ? "selected" : ""}>Another folder (full path)</option>
+        </select>
+      </label>
+      ${chosen === "other"
+        ? `<label class="field">Folder<input id="storage-other" autocomplete="off" placeholder="/share/gas" value="${esc(other)}"></label>
+           <p class="sub">Must be listed in <code>allowlist_external_dirs</code>. Photos there don't show in Media, and the AI Task can't read them.</p>`
+        : `<label class="field">Subfolder<input id="storage-sub" autocomplete="off" placeholder="gas_meter_reader" value="${esc(sub)}"></label>`}
+      <p class="sub">A NAS works too: add it under Settings → System → Storage → Network storage with usage <b>Media</b>, then choose it here. Existing photos are moved to the new folder.</p>
+      <div class="actions"><button data-act="storage" ${busy}>Move photos here</button></div>`;
   }
 
   // Correct or reject a reading that was already saved.
@@ -947,6 +972,13 @@ class GasMeterReaderPanel extends HTMLElement {
           <li>the meter id on the photo is different (a replaced meter?).</li>
         </ul>
         <p><b>Confirm</b> saves it (correct the number first if needed), <b>Read again</b> reads the photo once more, <b>Reject</b> discards it. Confirmed readings teach the built-in reader.</p>`)}
+      ${s("Where photos are kept", `
+        <p>Photos are filed as <i>photo folder / house id / YYYY / YYYY-MM / YYYY-MM-DD</i>, named with the time and meter id. The photo folder is <b>/media/gas_meter_reader</b> unless you change it.</p>
+        <ul>
+          <li>Administrators change it under <b>Meter · Photos · Reminders → Photo folder</b> on the Meter page: pick a media folder and a subfolder. Existing photos are moved there, and History keeps working.</li>
+          <li>For a NAS, add it first under Settings → System → Storage → Network storage, with usage <b>Media</b>. It then appears in the list.</li>
+          <li>Another folder works if it is listed in <code>allowlist_external_dirs</code>, but its photos don't show in Media and the AI Task can't read them.</li>
+        </ul>`)}
       ${s("A saved reading is wrong", `
         <p>Press <b>✎ Correct</b> next to the reading in History, or <b>Wrong? Correct it</b> under the last reading, type what the counter shows and save. <b>Reject this reading</b> removes it; the sensor goes back to the reading before it.</p>
         <ul>
@@ -963,7 +995,7 @@ class GasMeterReaderPanel extends HTMLElement {
           <li>If you get a <b>Check the calibration</b> warning, the box doesn't fit the drums or the digit count is wrong. Fix it and save: it learns again from your confirmed photos.</li>
         </ul>`)}
       ${s("When the meter is replaced", `
-        <p>When a photo shows a different meter id, the reading waits with a button for the new meter. You can also change it in <b>Meter replaced?</b> on the Meter page (administrators).</p>
+        <p>When a photo shows a different meter id, the reading waits with a button for the new meter. You can also change it under <b>Meter · Photos · Reminders</b> on the Meter page (administrators).</p>
         <ul>
           <li><b>Same model</b> mounted in the same place: the calibration and learned digits are kept.</li>
           <li><b>Different model</b>: learned digits are forgotten; take a photo of the new meter and calibrate again.</li>
@@ -1009,6 +1041,11 @@ class GasMeterReaderPanel extends HTMLElement {
     );
     root.querySelectorAll("input.file").forEach((f) => f.addEventListener("change", (ev) => this._upload(ev.target.files?.[0])));
     root.querySelectorAll("input.val").forEach((i) => i.addEventListener("input", () => (this._drafts[i.dataset.record] = i.value)));
+    root.querySelector("#storage-base")?.addEventListener("change", (e) => {
+      this._drafts["storage-base"] = e.target.value;
+      this._render();
+    });
+    for (const id of ["storage-sub", "storage-other"]) root.querySelector(`#${id}`)?.addEventListener("input", (e) => (this._drafts[id] = e.target.value));
     root.querySelectorAll("input.edit-val").forEach((i) => i.addEventListener("input", () => (this._drafts[`edit-${i.dataset.record}`] = i.value)));
     const num = (id) => {
       const v = root.querySelector(id)?.value;
@@ -1050,6 +1087,19 @@ class GasMeterReaderPanel extends HTMLElement {
           case "close-lightbox":
             this._lightbox = null;
             return this._render();
+          case "storage": {
+            const base = root.querySelector("#storage-base")?.value;
+            const folder = base === "other"
+              ? (root.querySelector("#storage-other")?.value || "").trim()
+              : [base.replace(/\/$/, ""), (root.querySelector("#storage-sub")?.value || "").trim().replace(/^\/+|\/+$/g, "")].filter(Boolean).join("/");
+            if (!folder) return this._say("Choose a folder.", true);
+            if (!confirm(`Keep the photos in ${folder}? Existing photos are moved there.`)) return;
+            return this._run(async () => {
+              const r = await this._ws("set_storage", { entry_id: this.profile.entry_id, folder });
+              for (const k of ["storage-base", "storage-sub", "storage-other"]) delete this._drafts[k];
+              this._message = { text: `Photos are now kept in ${r.storage_dir}.` + (r.moved ? ` ${r.moved} file(s) moved.` : "") + (r.left ? ` ${r.left} file(s) could not be moved: a file with the same name was already there.` : "") };
+            });
+          }
           case "edit":
             this._editing = id;
             this._render();
@@ -1162,7 +1212,7 @@ const STYLE = `
   .actions { display:flex; gap:8px; flex-wrap:wrap; margin:12px 0 4px; }
   input, select { font:inherit; font-size:16px; padding:10px 12px; min-height:44px; border-radius:8px; border:1px solid var(--divider-color); background:var(--secondary-background-color, transparent); color:inherit; }
   .field { display:block; margin:12px 0 4px; font-size:14px; color:var(--secondary-text-color); }
-  .field input { display:block; width:100%; margin-top:6px; color:var(--primary-text-color); }
+  .field input, .field select { display:block; width:100%; margin-top:6px; color:var(--primary-text-color); }
   .field.small { flex:1; min-width:120px; margin-top:0; }
   .big-input { font-size:22px !important; font-variant-numeric:tabular-nums; letter-spacing:1px; }
   button { font:inherit; font-size:15px; cursor:pointer; padding:10px 16px; min-height:44px; border-radius:8px; border:none; background:var(--primary-color); color:var(--text-primary-color, #fff); }
